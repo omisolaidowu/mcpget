@@ -15,6 +15,55 @@ const fixture = JSON.parse(
 ) as unknown;
 
 describe("OfficialRegistryAdapter", () => {
+  it("declares Registry capabilities and supports the provider-neutral cursor API", async () => {
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            servers: [],
+            metadata: { nextCursor: "opaque-next-cursor" },
+          }),
+          { status: 200 },
+        ),
+    );
+    const adapter = new OfficialRegistryAdapter({
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+
+    const result = await adapter.search!({
+      query: "linear",
+      pagination: { perPage: 25 },
+    });
+    const requestUrl = new URL(String(fetchImpl.mock.calls[0]?.[0]));
+
+    expect(adapter.metadata.id).toBe("official-mcp-registry");
+    expect(adapter.capabilities).toMatchObject({
+      searchModes: ["name"],
+      identifierLookup: true,
+      filters: [],
+      pagination: "cursor",
+    });
+    expect(requestUrl.searchParams.get("limit")).toBe("25");
+    expect(result).toMatchObject({
+      provider: { id: "official-mcp-registry" },
+      candidates: [],
+      pagination: {
+        hasMore: true,
+        nextCursor: "opaque-next-cursor",
+        perPage: 25,
+      },
+      metadata: { version: "latest", pagesFetched: 1 },
+    });
+
+    await adapter.search!({
+      query: "linear",
+      pagination: { cursor: result.pagination?.nextCursor, perPage: 25 },
+    });
+    expect(
+      new URL(String(fetchImpl.mock.calls[1]?.[0])).searchParams.get("cursor"),
+    ).toBe("opaque-next-cursor");
+  });
+
   it("requests the documented latest-version name search and normalizes candidates", async () => {
     const fetchImpl = vi.fn(
       async () => new Response(JSON.stringify(fixture), { status: 200 }),
@@ -30,6 +79,7 @@ describe("OfficialRegistryAdapter", () => {
     expect(requestUrl.searchParams.get("version")).toBe("latest");
     expect(candidates).toHaveLength(1);
     expect(candidates[0]).toMatchObject({
+      candidateId: "io.github.linear/mcp-server",
       name: "io.github.linear/mcp-server",
       version: "1.2.0",
       repositoryUrl: "https://github.com/linear/mcp-server",
@@ -56,6 +106,14 @@ describe("OfficialRegistryAdapter", () => {
           },
         ],
       },
+      sourceReferences: [
+        {
+          providerId: "official-mcp-registry",
+          sourceIdentifier: "io.github.linear/mcp-server",
+          registryIdentifier: "io.github.linear/mcp-server",
+          repositoryUrl: "https://github.com/linear/mcp-server",
+        },
+      ],
     });
     expect(candidates[0]?.sourceRecordUrl).toContain(
       "io.github.linear%2Fmcp-server",

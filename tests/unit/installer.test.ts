@@ -1,12 +1,22 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { JsonClientAdapter } from "../../src/installers/json-client-adapter.js";
 import { createInstallPlan } from "../../src/installers/plan-installer.js";
 import { CodexAdapter } from "../../src/installers/codex-adapter.js";
 import {
   installManagedNpm,
+  installManagedPython,
+  runManagedNpmProcess,
   managedInstallRoot,
   npmInvocation,
   releaseManagedAssociation,
@@ -14,6 +24,7 @@ import {
   validateNpmPackageIdentifier,
 } from "../../src/installers/managed-npm.js";
 import type { ServerCandidate } from "../../src/models/server-candidate.js";
+import { verifyStdioMcp } from "../../src/verification/mcp-connection.js";
 
 function candidate(overrides: Partial<ServerCandidate> = {}): ServerCandidate {
   return {
@@ -80,6 +91,222 @@ describe("installation planning and client config", () => {
     );
     expect(ephemeral.entry.args?.some((arg) => arg.includes("&&"))).toBe(false);
   });
+
+  it("plans and reuses an isolated Python package and its declared executable", async () => {
+    const source = candidate();
+    source.operational.packages = [
+      { registryType: "pypi", identifier: "example-server", version: "1.2.0" },
+    ];
+    expect(createInstallPlan(source)).toMatchObject({
+      strategy: "managed",
+      packageType: "pypi",
+      packageIdentifier: "example-server",
+    });
+    const root = await mkdtemp(join(tmpdir(), "mcpget-python-managed-"));
+    let runs = 0;
+    try {
+      const installer = async (directory: string, reference: string) => {
+        runs++;
+        expect(reference).toBe("example-server==1.2.0");
+        const venv = join(directory, "venv");
+        const scripts = join(
+          venv,
+          process.platform === "win32" ? "Scripts" : "bin",
+        );
+        const site =
+          process.platform === "win32"
+            ? join(venv, "Lib", "site-packages")
+            : join(venv, "lib", "python3.12", "site-packages");
+        const dist = join(site, "example_server-1.2.0.dist-info");
+        await mkdir(scripts, { recursive: true });
+        await mkdir(dist, { recursive: true });
+        await writeFile(
+          join(
+            scripts,
+            process.platform === "win32"
+              ? "example-server.exe"
+              : "example-server",
+          ),
+          "",
+        );
+        await writeFile(
+          join(dist, "METADATA"),
+          "Name: example-server\nVersion: 1.2.0\n",
+        );
+        await writeFile(
+          join(dist, "entry_points.txt"),
+          "[console_scripts]\nexample-server = example:main\n",
+        );
+      };
+      const first = await installManagedPython(
+        "example-server",
+        "1.2.0",
+        undefined,
+        { installRoot: root, runInstaller: installer },
+      );
+      const second = await installManagedPython(
+        "example-server",
+        "1.2.0",
+        undefined,
+        { installRoot: root, runInstaller: installer },
+      );
+      expect(runs).toBe(1);
+      expect(first.installedVersion).toBe("1.2.0");
+      expect(first.command).toContain("example-server");
+      expect(second.reused).toBe(true);
+      const metadata = JSON.parse(
+        await readFile(
+          join(first.directory, "mcpget-installation.json"),
+          "utf8",
+        ),
+      );
+      expect(metadata).toMatchObject({
+        installationType: "python",
+        python: { entryPoint: "example-server", entryTarget: "example:main" },
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects ambiguous Python executables rather than guessing", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mcpget-python-ambiguous-"));
+    try {
+      await expect(
+        installManagedPython("example-server", undefined, undefined, {
+          installRoot: root,
+          runInstaller: async (directory) => {
+            const venv = join(directory, "venv");
+            const site =
+              process.platform === "win32"
+                ? join(venv, "Lib", "site-packages")
+                : join(venv, "lib", "python3.12", "site-packages");
+            const dist = join(site, "example_server-1.2.0.dist-info");
+            await mkdir(dist, { recursive: true });
+            await writeFile(
+              join(dist, "METADATA"),
+              "Name: example-server\nVersion: 1.2.0\n",
+            );
+            await writeFile(
+              join(dist, "entry_points.txt"),
+              "[console_scripts]\nfirst = example:first\nsecond = example:second\n",
+            );
+          },
+        }),
+      ).rejects.toThrow("unambiguous console entry point");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects Python environments redirected outside the managed directory", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mcpget-python-link-"));
+    try {
+      const outside = join(root, "outside");
+      await mkdir(outside);
+      await writeFile(join(outside, "keep.txt"), "preserve");
+      await expect(
+        installManagedPython("example-server", undefined, undefined, {
+          installRoot: root,
+          runInstaller: async (directory) => {
+            await symlink(
+              outside,
+              join(directory, "venv"),
+              process.platform === "win32" ? "junction" : "dir",
+            );
+          },
+        }),
+      ).rejects.toThrow("outside its managed directory");
+      expect(await readFile(join(outside, "keep.txt"), "utf8")).toBe(
+        "preserve",
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(
+    spawnSync("uv", ["--version"]).status !== 0 ||
+      spawnSync("python", ["--version"]).status !== 0,
+  )(
+    "installs a local Python wheel with uv and initializes its real server",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "mcpget-python-real-"));
+      try {
+        const wheel = join(root, "example_server-1.2.0-py3-none-any.whl");
+        const generate = `import sys, zipfile
+dist = "example_server-1.2.0.dist-info/"
+server = """import json, sys
+def main():
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message.get('method') == 'initialize':
+            print(json.dumps({'jsonrpc':'2.0', 'id':message['id'], 'result':{'protocolVersion':'2025-11-25', 'capabilities':{}, 'serverInfo':{'name':'example','version':'1.2.0'}}}), flush=True)
+"""
+with zipfile.ZipFile(sys.argv[1], "w") as archive:
+    archive.writestr("example_server.py", server)
+    archive.writestr(dist + "METADATA", "Metadata-Version: 2.1\\nName: example-server\\nVersion: 1.2.0\\n")
+    archive.writestr(dist + "WHEEL", "Wheel-Version: 1.0\\nGenerator: fixture\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")
+    archive.writestr(dist + "entry_points.txt", "[console_scripts]\\nexample-server = example_server:main\\n")
+    archive.writestr(dist + "RECORD", "")
+`;
+        const generated = spawnSync("python", ["-c", generate, wheel], {
+          encoding: "utf8",
+        });
+        expect(generated.status, generated.stderr).toBe(0);
+        const installed = await installManagedPython(
+          "example-server",
+          "1.2.0",
+          60_000,
+          {
+            installRoot: root,
+            runInstaller: async (directory) => {
+              const venv = join(directory, "venv");
+              const python = join(
+                venv,
+                process.platform === "win32" ? "Scripts" : "bin",
+                process.platform === "win32" ? "python.exe" : "python",
+              );
+              const processOptions = {
+                cwd: directory,
+                env: { ...process.env, UV_CACHE_DIR: join(root, "uv-cache") },
+              };
+              await runManagedNpmProcess(
+                "uv",
+                ["venv", venv, "--no-python-downloads"],
+                60_000,
+                processOptions,
+              );
+              await runManagedNpmProcess(
+                "uv",
+                [
+                  "pip",
+                  "install",
+                  "--python",
+                  python,
+                  "--no-index",
+                  "--no-deps",
+                  "--",
+                  wheel,
+                ],
+                60_000,
+                processOptions,
+              );
+            },
+          },
+        );
+        const verification = await verifyStdioMcp(
+          installed.command,
+          installed.args,
+        );
+        expect(verification.status).toBe("connection_verified");
+        expect(verification.startupVerified).toBe(true);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
 
   it("installs a scoped npm package in isolation, resolves its executable/version, and reuses it", async () => {
     const root = await mkdtemp(join(tmpdir(), "mcpget-managed-"));

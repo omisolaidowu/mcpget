@@ -208,7 +208,11 @@ export async function inspectRecoveryState(
     const status = steps.some((step) => step.status === "failed")
       ? "failed"
       : servers?.[record.configName] &&
-          record.states.connection_verified.status === "completed"
+          record.states.connection_verified.status === "completed" &&
+          !(
+            record.github &&
+            record.states.setup_required.status === "setup_required"
+          )
         ? "verified"
         : servers?.[record.configName] &&
             record.states.configured.status === "completed"
@@ -221,7 +225,11 @@ export async function inspectRecoveryState(
         status === "verified"
           ? "MCPGet verified MCP protocol initialization; client loading and authentication are not implied."
           : status === "configured"
-            ? "The client configuration is present; MCP connection and authentication are not verified."
+            ? record.github &&
+              record.states.connection_verified.status === "completed" &&
+              record.states.setup_required.status === "setup_required"
+              ? "MCP initialization was verified, but manual integration setup remains incomplete."
+              : "The client configuration is present; MCP connection and authentication are not verified."
             : status === "failed"
               ? "An installation, configuration, or verification step failed."
               : "Installation or configuration is incomplete.",
@@ -537,6 +545,24 @@ export async function recoverPendingOperations(
           item.configName === operation.configName,
       );
 
+      const uncertainUpstream = record?.github?.upstreamExecutions?.find(
+        (execution) =>
+          (!execution.operationId || execution.operationId === operation.id) &&
+          (execution.status === "running" ||
+            execution.status === "interrupted"),
+      );
+      if (operation.kind === "install" && uncertainUpstream) {
+        uncertainUpstream.status = "interrupted";
+        await store.put(record!);
+        actions.push({
+          operationId: operation.id,
+          status: "blocked",
+          detail:
+            "An upstream operation was interrupted and its external effects or process termination cannot be confirmed. Review its recorded command and backup; the journal and files were retained.",
+        });
+        return;
+      }
+
       if (operation.kind === "remove") {
         if (entryExists) {
           if (!record) {
@@ -597,6 +623,7 @@ export async function recoverPendingOperations(
             detail: "Connection was not verified during recovery.",
             at: new Date().toISOString(),
           };
+          invalidateComponentChecks(record, true);
           record.lastError =
             "Interrupted installation has no corresponding client configuration entry.";
           await store.put(record);
@@ -615,7 +642,15 @@ export async function recoverPendingOperations(
           operationId: operation.id,
           status: "reconciled",
           detail:
-            "The client entry is absent; incomplete state and package association data were reconciled. Any package cleanup is separately reported after ownership and reference checks.",
+            "The client entry is absent; incomplete state and package association data were reconciled. Any package cleanup is separately reported after ownership and reference checks." +
+            (record?.github?.upstreamExecutions?.some(
+              (execution) =>
+                (!execution.operationId ||
+                  execution.operationId === operation.id) &&
+                execution.status === "failed",
+            )
+              ? " Upstream changes were not reversed; review the recorded operation and backup."
+              : ""),
         });
         return;
       }
@@ -681,6 +716,7 @@ export async function recoverPendingOperations(
           "Authentication was not independently verified during recovery.",
         at: new Date().toISOString(),
       };
+      invalidateComponentChecks(record);
       await store.put(record);
       await journal.complete(operation.id);
       actions.push({
@@ -714,6 +750,21 @@ export async function recoverPendingOperations(
     }
   }
   return includeRecoveryScope(actions, operationsToRecover);
+}
+
+function invalidateComponentChecks(
+  record: InstallationRecord,
+  packageMayBeRemoved = false,
+): void {
+  const component = record.github?.componentPlans?.find(
+    (item) => item.id === record.github?.selectedComponentId,
+  );
+  if (!component) return;
+  if (packageMayBeRemoved) component.status = "unknown";
+  component.lifecycleStatus = packageMayBeRemoved ? "unknown" : "configured";
+  component.verification.packageInstallation = "not_verified";
+  component.verification.executableAvailability = "not_verified";
+  component.verification.mcpInitialization = "not_verified";
 }
 
 function includeRecoveryScope(

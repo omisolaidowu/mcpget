@@ -17,6 +17,9 @@ const cli = join(root, "dist", "cli", "index.js");
 const preload = pathToFileURL(
   join(root, "tests", "fixtures", "acceptance-fetch.mjs"),
 ).href;
+const denyChildren = pathToFileURL(
+  join(root, "tests", "fixtures", "deny-child-processes.mjs"),
+).href;
 const tempRoots: string[] = [];
 
 beforeAll(() => {
@@ -57,12 +60,16 @@ async function isolatedEnvironment(mode = "primary") {
 }
 
 function run(args: string[], env: NodeJS.ProcessEnv, cwd = root) {
-  return spawnSync(process.execPath, ["--import", preload, cli, ...args], {
-    cwd,
-    env,
-    encoding: "utf8",
-    timeout: 30_000,
-  });
+  return spawnSync(
+    process.execPath,
+    ["--import", preload, "--import", denyChildren, cli, ...args],
+    {
+      cwd,
+      env,
+      encoding: "utf8",
+      timeout: 30_000,
+    },
+  );
 }
 
 function parseJson(result: ReturnType<typeof run>) {
@@ -499,7 +506,7 @@ describe("MCPGet built CLI agent workflow", () => {
     expect(remaining).toContain("[mcp_servers.existing]");
   });
 
-  it("requires --yes for install and remove in non-interactive JSON mode", async () => {
+  it("allows non-interactive installation but still requires approval for removal", async () => {
     const { codexHome, env } = await isolatedEnvironment("primary");
     await writeFile(
       join(codexHome, "config.toml"),
@@ -519,10 +526,9 @@ describe("MCPGet built CLI agent workflow", () => {
       ],
       env,
     );
-    expect(install.status).toBe(4);
+    expect(install.status).toBe(0);
     const installPayload = parseJson(install);
-    expectEnvelope(installPayload, "install", false);
-    expect(installPayload.error.code).toBe("MISSING_REQUIRED_INPUT");
+    expectEnvelope(installPayload, "install", true);
 
     const remove = run(["remove", "existing", "codex", "--json"], env);
     expect(remove.status).toBe(4);

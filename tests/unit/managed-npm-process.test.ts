@@ -85,9 +85,8 @@ describe("managed npm process lifecycle", () => {
       childPid = await readPid(childFile);
       if (process.platform === "win32") {
         await expect(run).rejects.toBeInstanceOf(ManagedNpmTerminationError);
-      } else {
-        await expect(run).rejects.toThrow(/failed with exit code 1/i);
       }
+      await expect(run).rejects.toThrow(/failed with exit code 1/i);
       expect(await waitForPidExit(parentPid)).toBe(true);
       if (process.platform !== "win32")
         expect(await waitForPidExit(childPid)).toBe(true);

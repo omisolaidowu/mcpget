@@ -15,7 +15,9 @@ import { CodexAdapter } from "../../src/installers/codex-adapter.js";
 const mocks = vi.hoisted(() => ({
   findManagedNpm: vi.fn(),
   installManagedNpm: vi.fn(),
+  installManagedPython: vi.fn(),
   managedInstallPath: vi.fn(),
+  managedPythonInstallPath: vi.fn(),
   releaseManagedAssociation: vi.fn(),
   updateManagedMetadata: vi.fn(),
   verifyStdioMcp: vi.fn(),
@@ -43,7 +45,9 @@ vi.mock("node:readline/promises", () => ({
 vi.mock("../../src/installers/managed-npm.js", () => ({
   findManagedNpm: mocks.findManagedNpm,
   installManagedNpm: mocks.installManagedNpm,
+  installManagedPython: mocks.installManagedPython,
   managedInstallPath: mocks.managedInstallPath,
+  managedPythonInstallPath: mocks.managedPythonInstallPath,
   releaseManagedAssociation: mocks.releaseManagedAssociation,
   updateManagedMetadata: mocks.updateManagedMetadata,
 }));
@@ -140,6 +144,74 @@ describe("Codex installation without the Codex CLI", () => {
     vi.restoreAllMocks();
   });
 
+  it("installs a published Python package and configures only the selected client", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "mcpget-python-cli-"));
+    const output = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      const codexHome = path.join(directory, ".codex");
+      await mkdir(codexHome);
+      await writeFile(
+        path.join(codexHome, "config.toml"),
+        '[mcp_servers.existing]\ncommand = "node"\n',
+      );
+      process.env.CODEX_HOME = codexHome;
+      const installation = path.join(directory, "python-installation");
+      const executable = path.join(installation, "venv", "server.exe");
+      mocks.managedPythonInstallPath.mockReturnValue(installation);
+      mocks.installManagedPython.mockResolvedValue({
+        directory: installation,
+        packageIdentifier: "example-server",
+        installedVersion: "1.2.0",
+        command: executable,
+        args: [],
+        reused: false,
+        lifecycleScriptsEnabled: false,
+      });
+      mocks.verifyStdioMcp.mockResolvedValue({
+        status: "connection_verified",
+        detail: "initialized",
+        startupVerified: true,
+      });
+      const program = new Command();
+      registerInstallCommand(program);
+      await program.parseAsync([
+        "node",
+        "mcpget",
+        "install",
+        "pypi:example-server==1.2.0",
+        "codex",
+        "--allow-repository-build",
+        "--allow-unlocked-dependencies",
+        "--allow-lifecycle-scripts",
+        "--approve-upstream-execution",
+        "--json",
+      ]);
+      expect(mocks.installManagedPython).toHaveBeenCalledWith(
+        "example-server",
+        "1.2.0",
+      );
+      expect(mocks.verifyStdioMcp).toHaveBeenCalledWith(executable, [], {});
+      expect(JSON.parse(output.mock.calls[0]![0] as string)).toMatchObject({
+        ok: true,
+        data: {
+          installation: { lifecycleScriptsEnabled: false },
+          states: {
+            configured: { status: "completed" },
+            connection_verified: { status: "completed" },
+          },
+        },
+      });
+      const config = await readFile(
+        path.join(codexHome, "config.toml"),
+        "utf8",
+      );
+      expect(config).toContain("[mcp_servers.existing]");
+      expect(config).toContain("[mcp_servers.example-server]");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("installs, writes, and independently verifies Codex TOML while no CLI is on PATH", async () => {
     const directory = await mkdtemp(
       path.join(tmpdir(), "mcpget-codex-install-"),
@@ -205,13 +277,7 @@ describe("Codex installation without the Codex CLI", () => {
       expect(errors).not.toHaveBeenCalled();
       expect(process.exitCode ?? 0).toBe(0);
       expect(output.mock.calls.flat().join("\n")).toContain(
-        "[COMPLETED] configured",
-      );
-      expect(output.mock.calls.flat().join("\n")).toContain(
-        "[COMPLETED] connection_verified",
-      );
-      expect(output.mock.calls.flat().join("\n")).toContain(
-        "AUTHENTICATION NOT VERIFIED",
+        "Status: Installed and initialized",
       );
       expect(mocks.records.length).toBeGreaterThan(1);
       const savedConfig = await readFile(
@@ -469,8 +535,8 @@ describe("Codex installation without the Codex CLI", () => {
     { client: "cursor", displayName: "Cursor" },
     { client: "codex", displayName: "OpenAI Codex" },
   ])(
-    "uses one confirmation with scripts disabled by default for $client",
-    async ({ client, displayName }) => {
+    "installs without routine confirmation and disables scripts for $client",
+    async ({ client }) => {
       const directory = await mkdtemp(
         path.join(tmpdir(), "mcpget-install-script-prompt-"),
       );
@@ -510,7 +576,6 @@ describe("Codex installation without the Codex CLI", () => {
           configurable: true,
           value: true,
         });
-        mocks.readlineAnswers.push("y");
         mocks.findManagedNpm.mockResolvedValue(undefined);
         mocks.managedInstallPath.mockReturnValue(
           path.join(directory, "installation"),
@@ -540,8 +605,7 @@ describe("Codex installation without the Codex CLI", () => {
           client,
         ]);
 
-        expect(mocks.readlineQuestions).toHaveLength(1);
-        expect(mocks.readlineQuestions[0]).toBe("Continue? [y/N] ");
+        expect(mocks.readlineQuestions).toHaveLength(0);
         expect(mocks.installManagedNpm).toHaveBeenCalledWith(
           "@example/server",
           undefined,
@@ -549,15 +613,8 @@ describe("Codex installation without the Codex CLI", () => {
           { allowLifecycleScripts: false },
         );
         const rendered = output.mock.calls.flat().join("\n");
-        expect(rendered).toContain(`Target: ${displayName}`);
-        expect(rendered).toContain("Package: @example/server");
-        expect(rendered).toContain(
-          "Version: latest; resolved version will be recorded",
-        );
-        expect(rendered).toContain("Installation location:");
-        expect(rendered).toContain(
-          "Package installation scripts: disabled by default.",
-        );
+        expect(rendered).toContain("MCP installed successfully.");
+        expect(rendered).toContain("Server: @example/server");
         expect(rendered).not.toContain("separately approved");
         expect(rendered.toLowerCase()).not.toContain("npm lifecycle scripts");
       } finally {
@@ -607,7 +664,7 @@ describe("Codex installation without the Codex CLI", () => {
         configurable: true,
         value: true,
       });
-      mocks.readlineAnswers.push("y", "west");
+      mocks.readlineAnswers.push("west");
       mocks.findManagedNpm.mockResolvedValue(undefined);
       mocks.managedInstallPath.mockReturnValue(
         path.join(directory, "installation"),
@@ -645,69 +702,14 @@ describe("Codex installation without the Codex CLI", () => {
         "codex",
       ]);
 
-      expect(mocks.readlineQuestions).toHaveLength(2);
-      expect(mocks.readlineQuestions[0]).toBe("Continue? [y/N] ");
-      expect(mocks.readlineQuestions[1]).toContain("SERVICE_REGION");
+      expect(mocks.readlineQuestions).toHaveLength(1);
+      expect(mocks.readlineQuestions[0]).toContain("SERVICE_REGION");
       expect(output.mock.calls.flat().join("\n")).toContain(
-        "[COMPLETED] configured",
+        "MCP installed successfully.",
       );
       expect(
         await readFile(path.join(directory, ".codex", "config.toml"), "utf8"),
       ).toContain("SERVICE_REGION");
-    } finally {
-      if (stdinDescriptor)
-        Object.defineProperty(process.stdin, "isTTY", stdinDescriptor);
-      if (stdoutDescriptor)
-        Object.defineProperty(process.stdout, "isTTY", stdoutDescriptor);
-      process.exitCode = 0;
-      await rm(directory, { recursive: true, force: true });
-    }
-  });
-
-  it("cancels cleanly when the user declines installation", async () => {
-    const directory = await mkdtemp(
-      path.join(tmpdir(), "mcpget-install-declined-"),
-    );
-    const stdinDescriptor = Object.getOwnPropertyDescriptor(
-      process.stdin,
-      "isTTY",
-    );
-    const stdoutDescriptor = Object.getOwnPropertyDescriptor(
-      process.stdout,
-      "isTTY",
-    );
-    const output = vi.spyOn(console, "log").mockImplementation(() => undefined);
-    try {
-      process.env.CODEX_HOME = path.join(directory, ".codex");
-      Object.defineProperty(process.stdin, "isTTY", {
-        configurable: true,
-        value: true,
-      });
-      Object.defineProperty(process.stdout, "isTTY", {
-        configurable: true,
-        value: true,
-      });
-      mocks.readlineAnswers.push("n");
-
-      const program = new Command();
-      registerInstallCommand(program);
-      await program.parseAsync([
-        "node",
-        "mcpget",
-        "install",
-        "npm:@example/server",
-        "codex",
-        "--json",
-      ]);
-
-      expect(mocks.readlineQuestions).toEqual(["Continue? [y/N] "]);
-      expect(mocks.installManagedNpm).not.toHaveBeenCalled();
-      expect(mocks.journalBegin).not.toHaveBeenCalled();
-      expect(JSON.parse(output.mock.calls[0]?.[0] as string)).toMatchObject({
-        ok: false,
-        error: { code: "CANCELLED" },
-      });
-      expect(process.exitCode).toBe(130);
     } finally {
       if (stdinDescriptor)
         Object.defineProperty(process.stdin, "isTTY", stdinDescriptor);
@@ -1006,7 +1008,7 @@ describe("Codex installation without the Codex CLI", () => {
     },
   ])(
     "reports configuration failure for $name installation",
-    async ({ flags, json, installationStatus }) => {
+    async ({ flags, json }) => {
       const directory = await mkdtemp(
         path.join(tmpdir(), "mcpget-codex-config-failure-"),
       );
@@ -1117,10 +1119,10 @@ describe("Codex installation without the Codex CLI", () => {
           const rendered = [...output.mock.calls, ...errors.mock.calls]
             .flat()
             .join("\n");
+          expect(summary).toContain("Installation failed.");
           expect(summary).toContain(
-            `${installationStatus}; CLIENT CONFIGURATION FAILED; MCP PROTOCOL VERIFICATION COMPLETED; AUTHENTICATION NOT VERIFIED`,
+            "Reason: Synthetic configuration write failure.",
           );
-          expect(summary).toContain(`[FAILED] configured: ${failureMessage}`);
           expect(
             rendered.match(/Synthetic configuration write failure\./g),
           ).toHaveLength(1);
@@ -1142,7 +1144,7 @@ describe("Codex installation without the Codex CLI", () => {
     },
   );
 
-  it("requires --yes for non-interactive JSON installation", async () => {
+  it("allows non-interactive JSON installation without --yes", async () => {
     const directory = await mkdtemp(
       path.join(tmpdir(), "mcpget-install-json-no-yes-"),
     );
@@ -1181,16 +1183,14 @@ describe("Codex installation without the Codex CLI", () => {
       const payload = JSON.parse(output.mock.calls[0]?.[0] as string) as {
         ok: boolean;
         command: string;
-        error: { code: string };
       };
       expect(payload).toMatchObject({
-        ok: false,
+        ok: true,
         command: "install",
-        error: { code: "MISSING_REQUIRED_INPUT" },
       });
       expect(errors).not.toHaveBeenCalled();
-      expect(process.exitCode).toBe(4);
-      expect(mocks.installManagedNpm).not.toHaveBeenCalled();
+      expect(process.exitCode ?? 0).toBe(0);
+      expect(mocks.installManagedNpm).toHaveBeenCalled();
     } finally {
       if (stdinDescriptor)
         Object.defineProperty(process.stdin, "isTTY", stdinDescriptor);

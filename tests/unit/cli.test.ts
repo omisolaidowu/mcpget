@@ -19,6 +19,7 @@ import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -1888,12 +1889,26 @@ describe("inspect command", () => {
 
 describe("CLI parser errors", () => {
   const cli = join(process.cwd(), "dist", "cli", "index.js");
+  const guard = pathToFileURL(
+    join(process.cwd(), "tests", "fixtures", "deny-child-processes.mjs"),
+  ).href;
 
   function run(args: string[], env: NodeJS.ProcessEnv = process.env) {
-    return spawnSync(process.execPath, [cli, ...args], {
+    if (
+      args[0] === "install" &&
+      !(args.length === 2 && args[1] === "--json") &&
+      (!env.MCPGET_TEST_HOME ||
+        env.HOME !== env.MCPGET_TEST_HOME ||
+        env.USERPROFILE !== env.MCPGET_TEST_HOME ||
+        env.MCPGET_DATA_DIR !== join(env.MCPGET_TEST_HOME, "data") ||
+        env.CODEX_HOME !== join(env.MCPGET_TEST_HOME, ".codex"))
+    )
+      throw new Error("Install tests require an isolated temporary home.");
+    return spawnSync(process.execPath, ["--import", guard, cli, ...args], {
       cwd: process.cwd(),
       encoding: "utf8",
-      env,
+      env: { ...env, NODE_OPTIONS: "" },
+      timeout: 30_000,
     });
   }
 
@@ -1979,29 +1994,48 @@ describe("CLI parser errors", () => {
     expect(result.stderr).toContain("unknown command");
   });
 
-  it("returns JSON approval failures for built install and remove commands", async () => {
+  it("blocks package-manager execution during built CLI installation tests", async () => {
+    expect(() => run(["install", "npm:@example/server", "codex"])).toThrow(
+      "Install tests require an isolated temporary home.",
+    );
+    const home = await mkdtemp(join(tmpdir(), "mcpget-cli-guard-"));
+    try {
+      const env = {
+        ...process.env,
+        MCPGET_TEST_HOME: home,
+        HOME: home,
+        USERPROFILE: home,
+        APPDATA: join(home, "AppData", "Roaming"),
+        LOCALAPPDATA: join(home, "AppData", "Local"),
+        XDG_CONFIG_HOME: join(home, ".config"),
+        MCPGET_DATA_DIR: join(home, "data"),
+        CODEX_HOME: join(home, ".codex"),
+      };
+      const result = run(
+        ["install", "npm:@example/server", "codex", "--json"],
+        env,
+      );
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(1);
+      expect(result.stderr).toBe("");
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        ok: false,
+        command: "install",
+        error: {
+          message: expect.stringContaining(
+            "Test fixture blocked child process execution.",
+          ),
+        },
+      });
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a JSON approval failure for a built remove command", async () => {
     const directory = await mkdtemp(join(tmpdir(), "mcpget-built-cli-"));
     const codexHome = join(directory, ".codex");
     try {
-      const install = run(
-        ["install", "npm:@example/server", "codex", "--json"],
-        { ...process.env, CODEX_HOME: codexHome },
-      );
-      expect(install.status).toBe(4);
-      expect(install.stderr).toBe("");
-      const installPayload = JSON.parse(install.stdout) as {
-        schemaVersion: number;
-        ok: boolean;
-        command: string;
-        error: { code: string };
-      };
-      expect(installPayload).toMatchObject({
-        schemaVersion: 1,
-        ok: false,
-        command: "install",
-        error: { code: "MISSING_REQUIRED_INPUT" },
-      });
-
       await mkdir(codexHome, { recursive: true });
       const configPath = join(codexHome, "config.toml");
       await writeFile(

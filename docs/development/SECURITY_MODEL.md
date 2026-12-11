@@ -2,7 +2,7 @@
 
 ## Current implementation limits
 
-Installation requires interactive confirmation. Package instructions are stored as argument arrays and no shell is invoked by MCPGet. npm packages are persistently installed in a package-specific MCPGet-owned directory and run from that managed location. npm lifecycle scripts and the installed server code execute after consent. Python and OCI remain available only through explicit ephemeral mode. Known required local environment inputs can be entered interactively; secret values are hidden at the prompt and are written only to the selected client's configuration. MCPGet does not store them in installation metadata. Client configuration and its backups may contain plaintext values; users are warned before credential entry and backups are permission-restricted. Skipped requirements leave setup pending and defer startup/connection verification. OAuth remains client/server-managed; optional Codex CLI OAuth login may launch the Codex CLI. File-based JSON and TOML adapters preserve unrelated configuration and validate resulting entries. The MCP TypeScript SDK performs protocol negotiation; successful initialization is not a security certification or proof that SaaS operations will work.
+Ordinary installation does not require separate confirmation once the source and client are clear. npm lifecycle scripts and supported upstream operations require separate explicit approval. MCPGet invokes package commands as argument arrays without a shell. Supported npm and Python packages can be installed in managed directories; OCI execution requires explicit ephemeral mode. Python source builds and server initialization can execute third-party code, and managed environments are not security sandboxes. Known required local environment inputs can be entered interactively; secret values are hidden at the prompt and written only to the selected client's configuration. MCPGet does not store them in installation metadata. Client configuration and its backups may contain plaintext values; users are warned before credential entry and backups are permission-restricted. Skipped requirements leave setup pending and defer startup/connection verification. OAuth remains client/server-managed; optional Codex CLI OAuth login may launch the Codex CLI. File-based JSON and TOML adapters preserve unrelated configuration and validate resulting entries. The MCP TypeScript SDK performs protocol negotiation; successful initialization is not a security certification or proof that SaaS operations will work.
 
 This document is the security baseline for current discovery, evaluation, and initial installation/configuration behavior. MCPGet may collect required environment values for client configuration, but does not manage OAuth tokens or claim authentication based solely on configuration, login-flow completion, or MCP initialization.
 
@@ -14,11 +14,11 @@ Keep publisher identity evidence separate from server metadata and domain associ
 
 Prefer explainable categories such as verified evidence, partial evidence, unknown, and conflicting evidence. Show provenance and freshness. A classification communicates evidence quality, not a guarantee that code is safe.
 
-Current Registry-only evaluation cannot independently verify publisher identity or vendor affiliation. Registry namespaces and publisher claims are shown as unverified evidence. A recommendation is not a trust rating or security certification.
+Registry and GitHub metadata cannot independently verify publisher identity or vendor affiliation. Registry namespaces and publisher claims are shown as unverified evidence. A recommendation is not a trust rating or security certification.
 
 ## Local package execution risks
 
-Local servers may execute code with the user's privileges. Before any future launch/install flow, disclose package identity, source, command, permissions, and execution behavior. Pin or otherwise verify artifacts where feasible; do not execute arbitrary packages silently. Review lifecycle scripts, supply-chain provenance, and update behavior.
+Local servers may execute code with the user's privileges. Review package identity, source, commands, permissions, and execution behavior before installation. Pin or otherwise verify artifacts where feasible, and review lifecycle scripts, supply-chain provenance, and update behavior.
 
 ## Remote endpoint risks
 
@@ -30,7 +30,7 @@ Use least privilege and documented flows. Do not put secrets in command-line arg
 
 ## Permission disclosure
 
-Before consequential actions, show the server, client, files or resources affected, network destinations, permissions, and authentication scopes that are known. Unknowns should be visible. Require explicit confirmation before installation.
+Before consequential actions, review the server, client, files or resources affected, network destinations, permissions, and authentication scopes that are known. Unknowns should be visible. Ordinary installation does not prompt for separate confirmation; npm lifecycle scripts and supported upstream operations require explicit approval.
 
 ## Configuration backups and rollback
 

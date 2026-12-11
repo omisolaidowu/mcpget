@@ -8,7 +8,9 @@ import {
   mkdir,
   readFile,
   readdir,
+  realpath,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -23,6 +25,13 @@ import {
   posix as importPathPosix,
 } from "node:path";
 import type { RegistryInputRequirement } from "../models/server-candidate.js";
+import { parseGitHubRepository } from "../discovery/github/repository-resolver.js";
+import {
+  downloadPublishedPythonWheel,
+  isPublishedPythonWheel,
+  type PublishedPythonWheel,
+} from "../discovery/pypi-release.js";
+import type { GitHubPackagePlan } from "./github-install-plan.js";
 import { getClientAdaptersForContext } from "./adapters.js";
 import { renameWithRetry, withFileLock } from "./file-lock.js";
 
@@ -47,6 +56,34 @@ export interface ManagedNpmOptions {
   ) => Promise<void>;
 }
 
+export function managedGitHubLaunch(
+  plan: GitHubPackagePlan,
+  directory: string,
+): { command: string; args: string[] } {
+  validateGitHubPackagePlan(plan);
+  if (plan.type === "npm")
+    return {
+      command: process.execPath,
+      args: [
+        join(
+          directory,
+          "node_modules",
+          ...plan.identifier.split("/"),
+          ...plan.entryTarget!.split("/"),
+        ),
+      ],
+    };
+  return {
+    command: join(
+      directory,
+      "venv",
+      process.platform === "win32" ? "Scripts" : "bin",
+      `${plan.entryPoint}${process.platform === "win32" ? ".exe" : ""}`,
+    ),
+    args: [],
+  };
+}
+
 export class ManagedNpmCancelledError extends Error {
   constructor(readonly signal: NodeJS.Signals | "ABORT") {
     super("Managed npm installation was cancelled.");
@@ -55,9 +92,9 @@ export class ManagedNpmCancelledError extends Error {
 }
 
 export class ManagedNpmTerminationError extends Error {
-  constructor(options?: ErrorOptions) {
+  constructor(options?: ErrorOptions, detail?: string) {
     super(
-      "MCPGet could not confirm that the npm process tree terminated. The incomplete managed directory was preserved and installation stopped for safety.",
+      `${detail ? `${detail} ` : ""}MCPGet could not confirm that the process tree terminated. The incomplete managed directory was preserved and installation stopped for safety.`,
       options,
     );
     this.name = "ManagedNpmTerminationError";
@@ -83,7 +120,16 @@ export interface ManagedMetadata {
   packageIdentifier: string;
   requestedVersion?: string;
   installedVersion: string;
-  installationType: "npm";
+  installationType:
+    "npm" | "python" | "github-npm" | "github-python" | "github-pypi";
+  python?: { entryPoint: string; entryTarget: string };
+  github?: {
+    repositoryUrl: string;
+    commitSha: string;
+    entryPoint: string;
+    entryTarget?: string;
+    publishedWheel?: PublishedPythonWheel;
+  };
   installationLocation: string;
   installedAt: string;
   lifecycleScriptsEnabled?: boolean;
@@ -143,13 +189,35 @@ export function managedInstallPath(
   return join(resolve(root), managedInstallKey(identifier, requestedVersion));
 }
 
+export function managedPythonInstallPath(
+  identifier: string,
+  requestedVersion?: string,
+  root = managedInstallRoot(),
+): string {
+  if (
+    !/^[a-z0-9][a-z0-9._-]*$/i.test(identifier) ||
+    (requestedVersion !== undefined && !isSafeVersion(requestedVersion))
+  )
+    throw new Error("The Python package identifier or version is invalid.");
+  return join(
+    resolve(root),
+    managedInstallKey(identifier, requestedVersion, undefined, "python"),
+  );
+}
+
 function managedInstallKey(
   identifier: string,
   requestedVersion?: string,
+  github?: ManagedMetadata["github"],
+  installationType: ManagedMetadata["installationType"] = "npm",
 ): string {
   const reference = `${identifier}${requestedVersion ? `@${requestedVersion}` : ""}`;
   return createHash("sha256")
-    .update(`npm|${reference}`)
+    .update(
+      github
+        ? `${installationType}|${github.repositoryUrl.toLowerCase()}|${github.commitSha}|${identifier}|${github.entryPoint}${github.publishedWheel ? `|${github.publishedWheel.version}|${github.publishedWheel.sha256}` : ""}`
+        : `${installationType}|${reference}`,
+    )
     .digest("hex")
     .slice(0, 24);
 }
@@ -180,7 +248,12 @@ export async function readManagedPackageMetadata(
     !isManagedMetadata(value) ||
     value.installationLocation !== resolve(directory) ||
     basename(resolve(directory)) !==
-      managedInstallKey(value.packageIdentifier, value.requestedVersion)
+      managedInstallKey(
+        value.packageIdentifier,
+        value.requestedVersion,
+        value.github,
+        value.installationType,
+      )
   ) {
     throw new Error(
       "Managed package metadata is invalid or unsupported; it was left unchanged.",
@@ -374,6 +447,727 @@ export async function installManagedNpm(
     },
     { timeoutMs: timeoutMs + 30_000 },
   );
+}
+
+export async function installManagedPython(
+  identifier: string,
+  requestedVersion?: string,
+  timeoutMs = 180_000,
+  options: {
+    installRoot?: string;
+    runInstaller?: (directory: string, reference: string) => Promise<void>;
+  } = {},
+): Promise<ManagedNpmResult> {
+  const directory = managedPythonInstallPath(
+    identifier,
+    requestedVersion,
+    options.installRoot,
+  );
+  const reference = requestedVersion
+    ? `${identifier}==${requestedVersion}`
+    : identifier;
+  return withFileLock(
+    directory,
+    async () => {
+      const metadata = await readManagedPackageMetadata(directory);
+      if (metadata) {
+        if (
+          metadata.installationType !== "python" ||
+          metadata.packageIdentifier !== identifier ||
+          metadata.requestedVersion !== requestedVersion ||
+          !metadata.python
+        )
+          throw new Error(
+            "Managed Python package metadata does not match the requested source.",
+          );
+        const installed = await resolveGitHubInstalledPackage(directory, {
+          type: "python",
+          identifier,
+          ...metadata.python,
+        });
+        if (installed.version !== metadata.installedVersion)
+          throw new Error(
+            "The managed Python package version no longer matches its metadata.",
+          );
+        return {
+          directory,
+          packageIdentifier: identifier,
+          installedVersion: installed.version,
+          command: installed.command,
+          args: installed.args,
+          reused: true,
+          lifecycleScriptsEnabled: false,
+        };
+      }
+      await isRealManagedDirectory(directory);
+      let existing: string[] = [];
+      try {
+        existing = await readdir(directory);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      if (existing.length)
+        throw new Error(
+          "The managed Python directory is not empty and has no valid metadata; inspect it before retrying.",
+        );
+      await mkdir(directory, { recursive: true });
+      try {
+        await (
+          options.runInstaller ??
+          (async (target: string, packageReference: string) => {
+            const venv = join(target, "venv");
+            const python = join(
+              venv,
+              process.platform === "win32" ? "Scripts" : "bin",
+              process.platform === "win32" ? "python.exe" : "python",
+            );
+            const env = isolatedInstallerEnvironment(target);
+            await runManagedNpmProcess(
+              "uv",
+              ["venv", venv, "--no-python-downloads"],
+              timeoutMs,
+              { env, cwd: target, label: "uv" },
+            );
+            await runManagedNpmProcess(
+              "uv",
+              [
+                "pip",
+                "install",
+                "--python",
+                python,
+                "--no-python-downloads",
+                "--no-config",
+                "--default-index",
+                "https://pypi.org/simple",
+                "--",
+                packageReference,
+              ],
+              timeoutMs,
+              { env, cwd: target, label: "uv" },
+            );
+          })
+        )(directory, reference);
+        const python = await discoverPythonEntryPoint(directory, identifier);
+        const installed = await resolveGitHubInstalledPackage(directory, {
+          type: "python",
+          identifier,
+          ...python,
+        });
+        if (requestedVersion && installed.version !== requestedVersion)
+          throw new Error(
+            "The installed Python package version differs from the requested version.",
+          );
+        await writeManagedMetadata(
+          join(directory, "mcpget-installation.json"),
+          {
+            schemaVersion: 1,
+            packageIdentifier: identifier,
+            ...(requestedVersion ? { requestedVersion } : {}),
+            installedVersion: installed.version,
+            installationType: "python",
+            python,
+            installationLocation: directory,
+            installedAt: new Date().toISOString(),
+            lifecycleScriptsEnabled: false,
+            servers: [],
+          },
+        );
+        return {
+          directory,
+          packageIdentifier: identifier,
+          installedVersion: installed.version,
+          command: installed.command,
+          args: installed.args,
+          reused: false,
+          lifecycleScriptsEnabled: false,
+        };
+      } catch (error) {
+        if (!(error instanceof ManagedNpmTerminationError)) {
+          try {
+            await rm(directory, {
+              recursive: true,
+              force: true,
+              maxRetries: 5,
+              retryDelay: 100,
+            });
+          } catch (cleanupError) {
+            throw new Error(
+              "The incomplete managed Python directory could not be removed; inspect it before retrying.",
+              { cause: cleanupError },
+            );
+          }
+        }
+        throw error;
+      }
+    },
+    { timeoutMs: timeoutMs * 2 + 30_000 },
+  );
+}
+
+export interface ManagedGitHubOptions {
+  installRoot?: string;
+  allowLifecycleScripts?: boolean;
+  allowRepositoryBuild?: boolean;
+  allowUnlockedDependencies?: boolean;
+  runInstaller?: (directory: string, plan: GitHubPackagePlan) => Promise<void>;
+}
+
+export function managedGitHubInstallPath(
+  plan: GitHubPackagePlan,
+  root = managedInstallRoot(),
+): string {
+  const github = validateGitHubPackagePlan(plan);
+  return join(
+    resolve(root),
+    managedInstallKey(
+      plan.identifier,
+      undefined,
+      github,
+      plan.type === "npm"
+        ? "github-npm"
+        : plan.publishedWheel
+          ? "github-pypi"
+          : "github-python",
+    ),
+  );
+}
+
+export async function installManagedGitHub(
+  plan: GitHubPackagePlan,
+  timeoutMs = 180_000,
+  options: ManagedGitHubOptions = {},
+): Promise<ManagedNpmResult> {
+  const github = validateGitHubPackagePlan(plan);
+  if (
+    plan.type === "python" &&
+    !plan.publishedWheel &&
+    options.allowRepositoryBuild !== true
+  )
+    throw new Error(
+      "Python source builds require explicit repository-build approval.",
+    );
+  if (plan.publishedWheel && options.allowUnlockedDependencies !== true)
+    throw new Error(
+      "The PyPI route requires explicit approval for unlocked dependencies.",
+    );
+  if (plan.type === "python" && options.allowLifecycleScripts)
+    throw new Error(
+      "npm lifecycle-script approval cannot be used for Python packages.",
+    );
+  const root = options.installRoot ?? managedInstallRoot();
+  const directory = managedGitHubInstallPath(plan, root);
+  const installationType =
+    plan.type === "npm"
+      ? "github-npm"
+      : plan.publishedWheel
+        ? "github-pypi"
+        : "github-python";
+  return withFileLock(
+    directory,
+    async () => {
+      const metadata = await readManagedPackageMetadata(directory);
+      if (metadata) {
+        if (
+          metadata.installationType !== installationType ||
+          metadata.packageIdentifier !== plan.identifier ||
+          JSON.stringify(metadata.github) !== JSON.stringify(github)
+        )
+          throw new Error(
+            "Managed GitHub package metadata does not match the requested source.",
+          );
+        if (
+          metadata.lifecycleScriptsEnabled !==
+          (options.allowLifecycleScripts === true)
+        )
+          throw new Error(
+            "The existing package was installed with a different lifecycle-script policy.",
+          );
+        if (plan.publishedWheel)
+          await verifyStoredWheel(directory, plan.publishedWheel);
+        const installed = await resolveGitHubInstalledPackage(directory, plan);
+        if (plan.declaredVersion && plan.declaredVersion !== installed.version)
+          throw new Error(
+            "The installed package version differs from the inspected manifest.",
+          );
+        if (installed.version !== metadata.installedVersion)
+          throw new Error(
+            "The managed GitHub package version no longer matches its metadata.",
+          );
+        return {
+          directory,
+          packageIdentifier: plan.identifier,
+          installedVersion: installed.version,
+          command: installed.command,
+          args: installed.args,
+          reused: true,
+          lifecycleScriptsEnabled: metadata.lifecycleScriptsEnabled === true,
+        };
+      }
+      await isRealManagedDirectory(directory);
+      let existing: string[] = [];
+      try {
+        existing = await readdir(directory);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      if (existing.length)
+        throw new Error(
+          "The managed GitHub directory is not empty and has no valid metadata; inspect it before retrying.",
+        );
+      await mkdir(directory, { recursive: true });
+      try {
+        await (
+          options.runInstaller ??
+          ((target, source) =>
+            runGitHubInstaller(
+              target,
+              source,
+              timeoutMs,
+              options.allowLifecycleScripts === true,
+            ))
+        )(directory, plan);
+        const installed = await resolveGitHubInstalledPackage(directory, plan);
+        if (plan.declaredVersion && plan.declaredVersion !== installed.version)
+          throw new Error(
+            "The installed package version differs from the inspected manifest.",
+          );
+        const managed: ManagedMetadata = {
+          schemaVersion: 1,
+          packageIdentifier: plan.identifier,
+          installedVersion: installed.version,
+          installationType,
+          installationLocation: directory,
+          installedAt: new Date().toISOString(),
+          lifecycleScriptsEnabled: options.allowLifecycleScripts === true,
+          github,
+          servers: [],
+        };
+        await writeManagedMetadata(
+          join(directory, "mcpget-installation.json"),
+          managed,
+        );
+        return {
+          directory,
+          packageIdentifier: plan.identifier,
+          installedVersion: installed.version,
+          command: installed.command,
+          args: installed.args,
+          reused: false,
+          lifecycleScriptsEnabled: options.allowLifecycleScripts === true,
+        };
+      } catch (error) {
+        if (!(error instanceof ManagedNpmTerminationError)) {
+          try {
+            await rm(directory, {
+              recursive: true,
+              force: true,
+              maxRetries: 5,
+              retryDelay: 100,
+            });
+          } catch (cleanupError) {
+            throw new Error(
+              "The incomplete managed GitHub directory could not be removed; inspect it before retrying.",
+              { cause: cleanupError },
+            );
+          }
+        }
+        throw error;
+      }
+    },
+    { timeoutMs: timeoutMs * 2 + 30_000 },
+  );
+}
+
+function validateGitHubPackagePlan(
+  plan: GitHubPackagePlan,
+): NonNullable<ManagedMetadata["github"]> {
+  const github = {
+    repositoryUrl: plan.repositoryUrl,
+    commitSha: plan.commitSha,
+    entryPoint: plan.entryPoint,
+    ...(plan.entryTarget ? { entryTarget: plan.entryTarget } : {}),
+    ...(plan.publishedWheel ? { publishedWheel: plan.publishedWheel } : {}),
+  };
+  if (
+    !isGitHubMetadata(github) ||
+    (plan.type !== "npm" && plan.type !== "python") ||
+    (plan.publishedWheel !== undefined &&
+      (plan.type !== "python" ||
+        !isPublishedPythonWheel(plan.publishedWheel) ||
+        normalizePythonName(plan.identifier) !==
+          normalizePythonName(plan.publishedWheel.name) ||
+        plan.declaredVersion !== plan.publishedWheel.version)) ||
+    !plan.entryTarget ||
+    (plan.type === "npm" &&
+      (!isSafeNpmIdentifier(plan.identifier) ||
+        !isSafeNpmTarget(plan.entryTarget))) ||
+    (plan.type === "python" &&
+      (!/^[a-z0-9][a-z0-9._-]*$/i.test(plan.identifier) ||
+        !/^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_.]*$/.test(
+          plan.entryTarget,
+        )))
+  )
+    throw new Error("The GitHub package source or executable is invalid.");
+  return github;
+}
+
+async function runGitHubInstaller(
+  directory: string,
+  plan: GitHubPackagePlan,
+  timeoutMs: number,
+  allowLifecycleScripts: boolean,
+): Promise<void> {
+  const env = isolatedInstallerEnvironment(directory);
+  if (plan.publishedWheel)
+    await downloadPublishedPythonWheel(
+      plan.publishedWheel,
+      join(directory, plan.publishedWheel.filename),
+    );
+  for (const invocation of gitHubInstallInvocations(
+    directory,
+    plan,
+    allowLifecycleScripts,
+  ))
+    await runManagedNpmProcess(invocation.command, invocation.args, timeoutMs, {
+      env,
+      cwd: directory,
+      label: invocation.label,
+    });
+}
+
+export function gitHubInstallInvocations(
+  directory: string,
+  plan: GitHubPackagePlan,
+  allowLifecycleScripts: boolean,
+): Array<{ command: string; args: string[]; label: string }> {
+  validateGitHubPackagePlan(plan);
+  const identity = parseGitHubRepository(plan.repositoryUrl);
+  if (plan.type === "npm") {
+    const archive = `https://codeload.github.com/${identity.owner}/${identity.name}/tar.gz/${plan.commitSha}`;
+    const args = [
+      "install",
+      "--prefix",
+      directory,
+      "--no-audit",
+      "--no-fund",
+      "--package-lock=true",
+      allowLifecycleScripts ? "--foreground-scripts" : "--ignore-scripts",
+      "--",
+      archive,
+    ];
+    const command = process.platform === "win32" ? process.execPath : "npm";
+    const actualArgs =
+      process.platform === "win32"
+        ? [
+            join(
+              dirname(process.execPath),
+              "node_modules",
+              "npm",
+              "bin",
+              "npm-cli.js",
+            ),
+            ...args,
+          ]
+        : args;
+    return [{ command, args: actualArgs, label: "npm" }];
+  }
+  const venv = join(directory, "venv");
+  const python = join(
+    venv,
+    process.platform === "win32" ? "Scripts" : "bin",
+    process.platform === "win32" ? "python.exe" : "python",
+  );
+  return [
+    {
+      command: "uv",
+      args: [
+        "venv",
+        venv,
+        ...(plan.publishedWheel?.requiresPython
+          ? ["--python", plan.publishedWheel.requiresPython]
+          : []),
+        "--no-python-downloads",
+      ],
+      label: "uv",
+    },
+    {
+      command: "uv",
+      args: [
+        "pip",
+        "install",
+        "--python",
+        python,
+        "--no-python-downloads",
+        ...(plan.publishedWheel
+          ? [
+              "--no-config",
+              "--only-binary",
+              ":all:",
+              "--default-index",
+              "https://pypi.org/simple",
+            ]
+          : []),
+        "--",
+        plan.publishedWheel
+          ? join(directory, plan.publishedWheel.filename)
+          : `git+${plan.repositoryUrl}@${plan.commitSha}`,
+      ],
+      label: "uv",
+    },
+  ];
+}
+
+async function verifyStoredWheel(
+  directory: string,
+  wheel: PublishedPythonWheel,
+): Promise<void> {
+  const path = join(directory, wheel.filename);
+  const info = await lstat(path);
+  if (!info.isFile() || info.isSymbolicLink() || info.size > 20_000_000)
+    throw new Error("The stored PyPI wheel is not a safe regular file.");
+  if (
+    createHash("sha256")
+      .update(await readFile(path))
+      .digest("hex") !== wheel.sha256
+  )
+    throw new Error(
+      "The stored PyPI wheel no longer matches its recorded hash.",
+    );
+}
+
+function isolatedInstallerEnvironment(directory: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    HOME: directory,
+    USERPROFILE: directory,
+    TMP: directory,
+    TEMP: directory,
+    TMPDIR: directory,
+    XDG_CACHE_HOME: join(directory, ".cache"),
+    UV_CACHE_DIR: join(directory, ".uv-cache"),
+    UV_PYTHON_DOWNLOADS: "never",
+    UV_LINK_MODE: "copy",
+    npm_config_cache: join(directory, ".npm-cache"),
+    npm_config_userconfig: join(directory, ".npmrc"),
+    npm_config_update_notifier: "false",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    PYTHONNOUSERSITE: "1",
+  };
+  for (const key of ["SystemRoot", "WINDIR", "PATHEXT", "ComSpec"])
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  return env;
+}
+
+async function resolveGitHubInstalledPackage(
+  directory: string,
+  plan: Pick<
+    GitHubPackagePlan,
+    "type" | "identifier" | "entryPoint" | "entryTarget"
+  >,
+): Promise<{ version: string; command: string; args: string[] }> {
+  if (plan.type === "npm") {
+    const installed = await resolveInstalledPackage(
+      directory,
+      plan.identifier,
+      plan.entryPoint,
+      plan.entryTarget,
+    );
+    return {
+      version: installed.version,
+      command: process.execPath,
+      args: [installed.bin],
+    };
+  }
+  const venv = await safePythonVenv(directory);
+  const executable = join(
+    venv,
+    process.platform === "win32" ? "Scripts" : "bin",
+    `${plan.entryPoint}${process.platform === "win32" ? ".exe" : ""}`,
+  );
+  const realExecutable = await realpath(executable);
+  if (!realExecutable.startsWith(`${await realpath(venv)}${sep}`))
+    throw new Error(
+      "The Python executable resolves outside its managed environment.",
+    );
+  if (!samePath(realExecutable, executable))
+    throw new Error(
+      "The Python executable differs from the planned configuration path.",
+    );
+  await access(realExecutable);
+  const siteDirectories =
+    process.platform === "win32"
+      ? [join(venv, "Lib", "site-packages")]
+      : (await readdir(join(venv, "lib")))
+          .filter((name) => /^python\d+\.\d+$/.test(name))
+          .map((name) => join(venv, "lib", name, "site-packages"));
+  const normalized = normalizePythonName(plan.identifier);
+  const found: string[] = [];
+  for (const site of siteDirectories) {
+    for (const name of await readdir(site)) {
+      if (!name.endsWith(".dist-info")) continue;
+      const distribution = name.slice(0, -".dist-info".length);
+      const separator = distribution.lastIndexOf("-");
+      if (
+        separator < 1 ||
+        normalizePythonName(distribution.slice(0, separator)) !== normalized
+      )
+        continue;
+      const metadataPath = join(site, name, "METADATA");
+      const actualMetadataPath = await realpath(metadataPath);
+      if (!actualMetadataPath.startsWith(`${await realpath(venv)}${sep}`))
+        throw new Error(
+          "Python package metadata resolves outside its managed environment.",
+        );
+      if ((await stat(actualMetadataPath)).size > 1_000_000)
+        throw new Error(
+          "Installed Python package metadata exceeds the safety limit.",
+        );
+      const content = await readFile(actualMetadataPath, "utf8");
+      const packageName = /^Name:\s*(\S+)\s*$/im.exec(content)?.[1];
+      const version = /^Version:\s*(\S+)\s*$/im.exec(content)?.[1];
+      const entriesPath = await realpath(join(site, name, "entry_points.txt"));
+      if (
+        !entriesPath.startsWith(`${await realpath(venv)}${sep}`) ||
+        (await stat(entriesPath)).size > 1_000_000
+      )
+        throw new Error(
+          "Python entry-point metadata is unsafe or exceeds the size limit.",
+        );
+      const entries = await readFile(entriesPath, "utf8");
+      if (
+        packageName &&
+        normalizePythonName(packageName) === normalized &&
+        version &&
+        isSafeVersion(version) &&
+        pythonEntryPointMatches(entries, plan.entryPoint, plan.entryTarget!)
+      )
+        found.push(version);
+    }
+  }
+  if (found.length !== 1)
+    throw new Error(
+      "The installed Python package identity or version could not be verified.",
+    );
+  return { version: found[0]!, command: realExecutable, args: [] };
+}
+
+async function discoverPythonEntryPoint(
+  directory: string,
+  identifier: string,
+): Promise<{ entryPoint: string; entryTarget: string }> {
+  const venv = await safePythonVenv(directory);
+  const venvReal = await realpath(venv);
+  const siteDirectories =
+    process.platform === "win32"
+      ? [join(venv, "Lib", "site-packages")]
+      : (await readdir(join(venv, "lib")))
+          .filter((name) => /^python\d+\.\d+$/.test(name))
+          .map((name) => join(venv, "lib", name, "site-packages"));
+  const matches: Array<{ entryPoint: string; entryTarget: string }> = [];
+  let distributions = 0;
+  for (const site of siteDirectories) {
+    for (const name of await readdir(site)) {
+      if (!name.endsWith(".dist-info")) continue;
+      const distribution = name.slice(0, -".dist-info".length);
+      const separator = distribution.lastIndexOf("-");
+      if (
+        separator < 1 ||
+        normalizePythonName(distribution.slice(0, separator)) !==
+          normalizePythonName(identifier)
+      )
+        continue;
+      distributions++;
+      const metadataPath = await realpath(join(site, name, "METADATA"));
+      const entriesPath = await realpath(join(site, name, "entry_points.txt"));
+      for (const file of [metadataPath, entriesPath])
+        if (
+          !file.startsWith(`${venvReal}${sep}`) ||
+          (await stat(file)).size > 1_000_000
+        )
+          throw new Error(
+            "Python package metadata is unsafe or exceeds the size limit.",
+          );
+      const metadata = await readFile(metadataPath, "utf8");
+      const packageName = /^Name:\s*(\S+)\s*$/im.exec(metadata)?.[1];
+      if (
+        !packageName ||
+        normalizePythonName(packageName) !== normalizePythonName(identifier)
+      )
+        throw new Error(
+          "The installed Python package identity could not be verified.",
+        );
+      let section = "";
+      for (const line of (await readFile(entriesPath, "utf8")).split(/\r?\n/)) {
+        const header = /^\s*\[([^\]]+)\]\s*$/.exec(line);
+        if (header) section = header[1]!.trim();
+        else if (section === "console_scripts") {
+          const entry =
+            /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*=\s*([A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_.]*)\s*$/.exec(
+              line,
+            );
+          if (entry)
+            matches.push({ entryPoint: entry[1]!, entryTarget: entry[2]! });
+        }
+      }
+    }
+  }
+  if (distributions !== 1)
+    throw new Error(
+      "The installed Python package identity could not be verified.",
+    );
+  const named = matches.filter(
+    (entry) =>
+      normalizePythonName(entry.entryPoint) === normalizePythonName(identifier),
+  );
+  if (named.length === 1) return named[0]!;
+  if (matches.length === 1) return matches[0]!;
+  throw new Error(
+    "The Python package does not declare one unambiguous console entry point.",
+  );
+}
+
+async function safePythonVenv(directory: string): Promise<string> {
+  const venv = join(directory, "venv");
+  const info = await lstat(venv);
+  const root = await realpath(directory);
+  const actual = await realpath(venv);
+  if (
+    !info.isDirectory() ||
+    info.isSymbolicLink() ||
+    !actual.startsWith(`${root}${sep}`)
+  )
+    throw new Error("The Python environment is outside its managed directory.");
+  return venv;
+}
+
+function normalizePythonName(value: string): string {
+  return value.toLowerCase().replace(/[-_.]+/g, "-");
+}
+
+function pythonEntryPointMatches(
+  contents: string,
+  name: string,
+  target: string,
+): boolean {
+  let section = "";
+  for (const line of contents.split(/\r?\n/)) {
+    const header = /^\s*\[([^\]]+)\]\s*$/.exec(line);
+    if (header) section = header[1]!.trim();
+    else if (section === "console_scripts") {
+      const entry = /^\s*([^=\s]+)\s*=\s*(.*?)\s*$/.exec(line);
+      if (entry?.[1] === name && entry[2] === target) return true;
+    }
+  }
+  return false;
+}
+
+function samePath(left: string, right: string): boolean {
+  const first = resolve(left);
+  const second = resolve(right);
+  return process.platform === "win32"
+    ? first.toLowerCase() === second.toLowerCase()
+    : first === second;
 }
 
 export async function updateManagedMetadata(
@@ -603,18 +1397,41 @@ async function writeManagedMetadata(
 async function resolveInstalledPackage(
   directory: string,
   identifier: string,
+  expectedEntryPoint?: string,
+  expectedEntryTarget?: string,
 ): Promise<{ version: string; bin: string }> {
   const packageDir = join(directory, "node_modules", ...identifier.split("/"));
+  const resolvedPackageDir = await realpath(packageDir);
+  if (!resolvedPackageDir.startsWith(`${await realpath(directory)}${sep}`))
+    throw new Error(
+      "The npm package resolves outside its managed installation directory.",
+    );
+  const metadataPath = await realpath(join(packageDir, "package.json"));
+  if (
+    !metadataPath.startsWith(`${resolvedPackageDir}${sep}`) ||
+    (await stat(metadataPath)).size > 1_000_000
+  )
+    throw new Error(
+      "The npm package metadata is unsafe or exceeds the size limit.",
+    );
   const metadata = JSON.parse(
-    await readFile(join(packageDir, "package.json"), "utf8"),
+    await readFile(metadataPath, "utf8"),
   ) as PackageMetadata;
   if (metadata.name !== identifier || typeof metadata.version !== "string")
     throw new Error(
       "npm completed, but the installed package identity or version could not be verified.",
     );
   let binValue: unknown;
-  if (typeof metadata.bin === "string") binValue = metadata.bin;
-  else if (
+  if (typeof metadata.bin === "string") {
+    if (
+      expectedEntryPoint &&
+      expectedEntryPoint !== identifier.split("/").at(-1)
+    )
+      throw new Error(
+        "The installed npm package executable does not match the inspected entry point.",
+      );
+    binValue = metadata.bin;
+  } else if (
     typeof metadata.bin === "object" &&
     metadata.bin !== null &&
     !Array.isArray(metadata.bin)
@@ -624,21 +1441,38 @@ async function resolveInstalledPackage(
       .split("/")
       .at(-1)!
       .replace(/^mcp-server-/, "");
-    binValue =
-      bins[preferred] ??
-      (Object.keys(bins).length === 1 ? Object.values(bins)[0] : undefined);
+    binValue = expectedEntryPoint
+      ? bins[expectedEntryPoint]
+      : (bins[preferred] ??
+        (Object.keys(bins).length === 1 ? Object.values(bins)[0] : undefined));
   }
   if (typeof binValue !== "string")
     throw new Error(
       "The installed npm package does not expose an unambiguous executable. Inspect the package documentation before using it.",
+    );
+  if (
+    expectedEntryTarget &&
+    binValue.replace(/^(?:\.\/)+/, "") !== expectedEntryTarget
+  )
+    throw new Error(
+      "The installed npm executable path differs from the inspected manifest.",
     );
   const bin = resolve(packageDir, binValue);
   if (!isAbsolute(bin) || !bin.startsWith(`${resolve(packageDir)}${sep}`))
     throw new Error(
       "The npm package executable points outside its installation directory.",
     );
-  await readFile(bin);
-  return { version: metadata.version, bin };
+  const resolvedBin = await realpath(bin);
+  if (!resolvedBin.startsWith(`${resolvedPackageDir}${sep}`))
+    throw new Error(
+      "The npm package executable resolves outside its installation directory.",
+    );
+  if (expectedEntryTarget && !samePath(resolvedBin, bin))
+    throw new Error(
+      "The npm executable differs from the planned configuration path.",
+    );
+  await access(resolvedBin);
+  return { version: metadata.version, bin: resolvedBin };
 }
 
 async function readDocumentedRequirements(
@@ -758,6 +1592,16 @@ function parseNpmPackageReference(packageReference: string): {
 
 export interface ManagedNpmProcessOptions {
   signal?: AbortSignal;
+  env?: NodeJS.ProcessEnv;
+  label?: string;
+  cwd?: string;
+  stdio?: "ignore" | "inherit";
+  timeoutMessage?: string;
+  capture?: {
+    stdout: (data: Buffer) => void;
+    stderr: (data: Buffer) => void;
+    exit: (code: number | null, signal: NodeJS.Signals | null) => void;
+  };
   gracefulTimeoutMs?: number;
   forceTimeoutMs?: number;
   terminateTree?: (
@@ -781,9 +1625,18 @@ export async function runManagedNpmProcess(
   const child = spawn(command, args, {
     shell: false,
     windowsHide: true,
-    stdio: "ignore",
+    stdio: options.capture
+      ? ["ignore", "pipe", "pipe"]
+      : (options.stdio ?? "ignore"),
     detached: process.platform !== "win32",
+    ...(options.env ? { env: options.env } : {}),
+    ...(options.cwd ? { cwd: options.cwd } : {}),
   });
+  if (options.capture) {
+    const capture = options.capture;
+    child.stdout?.on("data", (data: Buffer) => capture.stdout(data));
+    child.stderr?.on("data", (data: Buffer) => capture.stderr(data));
+  }
   const exitPromise = new Promise<{
     code: number | null;
     signal: NodeJS.Signals | null;
@@ -840,22 +1693,33 @@ export async function runManagedNpmProcess(
           error,
         );
       throw new Error(
-        `Could not start or monitor the npm runtime: ${error instanceof Error ? error.message : "unknown process error"}`,
+        `Could not start or monitor the ${options.label ?? "npm"} runtime: ${error instanceof Error ? error.message : "unknown process error"}`,
         { cause: error },
       );
     }
 
     if (outcome !== "timeout" && outcome !== "cancelled") {
+      options.capture?.exit(outcome.code, outcome.signal);
       if (outcome.code === 0) return;
-      if (child.pid !== undefined)
-        await terminateOrFail(
-          child,
-          terminateTree,
-          options.gracefulTimeoutMs,
-          options.forceTimeoutMs,
-        );
+      if (child.pid !== undefined) {
+        try {
+          await terminateOrFail(
+            child,
+            terminateTree,
+            options.gracefulTimeoutMs,
+            options.forceTimeoutMs,
+          );
+        } catch (error) {
+          if (error instanceof ManagedNpmTerminationError)
+            throw new ManagedNpmTerminationError(
+              { cause: error },
+              `Managed ${options.label ?? "npm"} installation failed with exit code ${outcome.code ?? "unknown"}.`,
+            );
+          throw error;
+        }
+      }
       throw new Error(
-        `Managed npm installation failed with exit code ${outcome.code ?? "unknown"}. Review npm's local diagnostics and retry.`,
+        `Managed ${options.label ?? "npm"} installation failed with exit code ${outcome.code ?? "unknown"}.`,
       );
     }
 
@@ -867,7 +1731,8 @@ export async function runManagedNpmProcess(
     );
     if (outcome === "cancelled") throw cancellation;
     throw new Error(
-      "Managed npm installation timed out; the incomplete isolated installation was removed.",
+      options.timeoutMessage ??
+        `Managed ${options.label ?? "npm"} installation timed out; the incomplete isolated installation was removed.`,
     );
   } finally {
     if (timer) clearTimeout(timer);
@@ -1053,7 +1918,9 @@ function isManagedMetadata(value: unknown): value is ManagedMetadata {
     !isSafeNpmIdentifier(metadata.packageIdentifier) ||
     typeof metadata.installedVersion !== "string" ||
     !isSafeVersion(metadata.installedVersion) ||
-    metadata.installationType !== "npm" ||
+    !["npm", "python", "github-npm", "github-python", "github-pypi"].includes(
+      String(metadata.installationType),
+    ) ||
     typeof metadata.installationLocation !== "string" ||
     typeof metadata.installedAt !== "string" ||
     !Number.isFinite(Date.parse(metadata.installedAt)) ||
@@ -1063,6 +1930,48 @@ function isManagedMetadata(value: unknown): value is ManagedMetadata {
         !isSafeVersion(metadata.requestedVersion))) ||
     (metadata.lifecycleScriptsEnabled !== undefined &&
       typeof metadata.lifecycleScriptsEnabled !== "boolean")
+  )
+    return false;
+  if (metadata.installationType === "npm") {
+    if (metadata.github !== undefined || metadata.python !== undefined)
+      return false;
+  } else if (metadata.installationType === "python") {
+    const python = metadata.python;
+    if (
+      metadata.github !== undefined ||
+      typeof python !== "object" ||
+      python === null ||
+      Array.isArray(python) ||
+      typeof (python as Record<string, unknown>).entryPoint !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(
+        (python as { entryPoint: string }).entryPoint,
+      ) ||
+      typeof (python as Record<string, unknown>).entryTarget !== "string" ||
+      !/^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_.]*$/.test(
+        (python as { entryTarget: string }).entryTarget,
+      )
+    )
+      return false;
+  } else if (
+    metadata.python !== undefined ||
+    !isGitHubMetadata(metadata.github) ||
+    !metadata.github.entryTarget ||
+    (metadata.installationType === "github-npm" &&
+      !isSafeNpmTarget(metadata.github.entryTarget)) ||
+    (metadata.installationType === "github-python" &&
+      !/^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_.]*$/.test(
+        metadata.github.entryTarget,
+      )) ||
+    (metadata.installationType === "github-pypi" &&
+      (!isPublishedPythonWheel(metadata.github.publishedWheel) ||
+        normalizePythonName(metadata.packageIdentifier) !==
+          normalizePythonName(metadata.github.publishedWheel.name) ||
+        metadata.installedVersion !== metadata.github.publishedWheel.version ||
+        !/^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_.]*$/.test(
+          metadata.github.entryTarget,
+        ))) ||
+    (metadata.installationType !== "github-pypi" &&
+      metadata.github.publishedWheel !== undefined)
   )
     return false;
   const serverIdentifiers = new Set<string>();
@@ -1101,6 +2010,46 @@ function isManagedMetadata(value: unknown): value is ManagedMetadata {
     serverIdentifiers.add(identifier);
     return true;
   });
+}
+
+function isSafeNpmTarget(value: string): boolean {
+  return (
+    /^[A-Za-z0-9_./@+-]{1,240}$/.test(value) &&
+    value
+      .split("/")
+      .every((part) => part !== "" && part !== "." && part !== "..")
+  );
+}
+
+function isGitHubMetadata(
+  value: unknown,
+): value is NonNullable<ManagedMetadata["github"]> {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const github = value as Record<string, unknown>;
+  if (
+    typeof github.repositoryUrl !== "string" ||
+    typeof github.commitSha !== "string" ||
+    !/^[a-f0-9]{40}$/.test(github.commitSha) ||
+    typeof github.entryPoint !== "string" ||
+    !/^[a-z0-9][a-z0-9._-]{0,99}$/i.test(github.entryPoint) ||
+    (github.publishedWheel !== undefined &&
+      !isPublishedPythonWheel(github.publishedWheel)) ||
+    (github.entryTarget !== undefined &&
+      (typeof github.entryTarget !== "string" ||
+        !/^[A-Za-z0-9_./@+:-]{1,240}$/.test(github.entryTarget) ||
+        github.entryTarget
+          .split("/")
+          .some((part) => part === "" || part === "." || part === "..")))
+  )
+    return false;
+  try {
+    return (
+      parseGitHubRepository(github.repositoryUrl).url === github.repositoryUrl
+    );
+  } catch {
+    return false;
+  }
 }
 
 function isSafeNpmIdentifier(value: string): boolean {

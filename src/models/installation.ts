@@ -1,4 +1,9 @@
 import type { ClientId, ConfigurationScope } from "../installers/types.js";
+import type { PublishedPythonWheel } from "../discovery/pypi-release.js";
+import type {
+  GitHubComponentPlan,
+  GitHubComponentRelationship,
+} from "./github-component.js";
 
 export type InstallationStepStatus =
   | "completed"
@@ -23,6 +28,50 @@ export interface InstallationRecord {
   packageIdentifier?: string;
   installedVersion?: string;
   lifecycleScriptsEnabled?: boolean;
+  github?: {
+    repositoryUrl: string;
+    owner: string;
+    repository: string;
+    selectedReference: { kind: "branch" | "tag" | "commit"; value: string };
+    commitSha: string;
+    profile: "Standard Python" | "Standard Node.js";
+    publishedWheel?: PublishedPythonWheel;
+    upstreamExecutions?: Array<{
+      methodId: string;
+      componentId: string;
+      operationId?: string;
+      source?: {
+        type: "pypi";
+        package: string;
+        version: string;
+        sha256: string;
+        inspectionCommit: string;
+      };
+      command: string;
+      args: string[];
+      cwd: string;
+      environmentNames: string[];
+      approval: "explicit";
+      status: "running" | "completed" | "failed" | "interrupted";
+      startedAt: string;
+      finishedAt?: string;
+      exitCode?: number | null;
+      stdoutBytes?: number;
+      stderrBytes?: number;
+      stdoutTruncated?: boolean;
+      stderrTruncated?: boolean;
+      configBackupPath?: string;
+    }>;
+    manualActions: string[];
+    selectedComponentId?: string;
+    componentPlans?: GitHubComponentPlan[];
+    componentRelationships?: GitHubComponentRelationship[];
+    components: Array<{
+      name: string;
+      automation: "automated" | "manual";
+      status: "pending" | "installed" | "verified" | "failed" | "manual";
+    }>;
+  };
   remoteEndpoint?: string;
   remoteEndpointTrust?: "pending" | "public_https" | "rejected";
   configName: string;

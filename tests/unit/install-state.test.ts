@@ -7,6 +7,48 @@ import { InstallationStateStore } from "../../src/installers/state-store.js";
 import { reportStates } from "../../src/cli/commands/install.js";
 
 describe("installation state tracking", () => {
+  it("does not claim a GitHub installation succeeded when setup is pending before installation", () => {
+    const record = createInstallationRecord({
+      id: "github:server",
+      serverIdentifier: "github:server",
+      displayName: "server",
+      client: "codex",
+      source: "github",
+      strategy: "managed",
+      configName: "server",
+      configPath: "config.toml",
+      github: {
+        repositoryUrl: "https://github.com/acme/server",
+        owner: "acme",
+        repository: "server",
+        selectedReference: { kind: "branch", value: "main" },
+        commitSha: "a".repeat(40),
+        profile: "Standard Python",
+        manualActions: ["Install the addon."],
+        components: [],
+      },
+    });
+    record.states.setup_required = {
+      status: "setup_required",
+      detail: "Addon pending.",
+    };
+    const output = reportStates(record);
+    expect(output).toContain("Installation failed.");
+    expect(output).not.toContain("MCP installed successfully.");
+    record.states.installed = { status: "failed", detail: "Install failed." };
+    record.states.configured = { status: "completed", detail: "Entry exists." };
+    record.states.connection_verified = {
+      status: "completed",
+      detail: "Initialized.",
+    };
+    record.states.setup_required = {
+      status: "not_applicable",
+      detail: "No setup.",
+    };
+    expect(reportStates(record)).toContain("Installation failed.");
+    expect(reportStates(record)).not.toContain("MCP installed successfully.");
+  });
+
   it("records inapplicable states explicitly and persists independent progress", async () => {
     const directory = await mkdtemp(join(tmpdir(), "mcpget-state-"));
     const path = join(directory, "installations.json");
@@ -144,7 +186,7 @@ describe("installation state tracking", () => {
       detail: "MCP initialization does not verify authentication.",
     };
 
-    const output = reportStates(record);
+    const output = reportStates(record, true);
     expect(output).toContain("THUNDERBIT_API_KEY");
     expect(output).toContain("[NOT_VERIFIED] authenticated");
     expect(output).toContain("AUTHENTICATION NOT VERIFIED");
@@ -182,7 +224,7 @@ describe("installation state tracking", () => {
       status: "not_verified",
       detail: "Authentication was not independently verified.",
     };
-    const output = reportStates(record);
+    const output = reportStates(record, true);
     expect(output).toContain("REQUIRED SETUP IS PENDING");
     expect(output).toContain("THUNDERBIT_API_KEY");
     expect(output).toContain("[NOT_VERIFIED] authenticated");
@@ -217,7 +259,7 @@ describe("installation state tracking", () => {
       status: "not_verified",
       detail: "Authentication was not independently verified.",
     };
-    const output = reportStates(record);
+    const output = reportStates(record, true);
     expect(output).toContain(
       "INSTALLATION COMPLETED; CLIENT CONFIGURATION FAILED; MCP PROTOCOL VERIFICATION COMPLETED; AUTHENTICATION NOT VERIFIED",
     );

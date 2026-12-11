@@ -1,4 +1,12 @@
-import type { ServerCandidate } from "../../models/server-candidate.js";
+import {
+  deduplicateCandidates,
+  type ServerCandidate,
+} from "../../models/server-candidate.js";
+import type {
+  DiscoveryProvider,
+  DiscoveryProviderSearchResult,
+  DiscoverySearchRequest,
+} from "../provider.js";
 import {
   hasCredentialLikeUrlFragment,
   hasSensitiveUrlQuery,
@@ -9,6 +17,7 @@ const REGISTRY_BASE_URL = "https://registry.modelcontextprotocol.io";
 const REGISTRY_SERVERS_PATH = "/v0.1/servers";
 const PAGE_SIZE = 100;
 const MAX_PAGES = 100;
+const REGISTRY_PROVIDER_ID = "official-mcp-registry";
 
 export type RegistryErrorReason =
   | "invalid_query"
@@ -49,7 +58,20 @@ interface RegistryPage {
   nextCursor?: string;
 }
 
-export class OfficialRegistryAdapter {
+export class OfficialRegistryAdapter implements DiscoveryProvider {
+  readonly metadata = {
+    id: REGISTRY_PROVIDER_ID,
+    name: "Official MCP Registry",
+    sourceType: "registry",
+    baseUrl: REGISTRY_BASE_URL,
+  };
+  readonly capabilities = {
+    searchModes: ["name"] as const,
+    identifierLookup: true,
+    filters: [] as const,
+    pagination: "cursor" as const,
+  };
+
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly baseUrl: string;
@@ -63,6 +85,65 @@ export class OfficialRegistryAdapter {
     }
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.baseUrl = options.baseUrl ?? REGISTRY_BASE_URL;
+  }
+
+  async search(
+    request: DiscoverySearchRequest,
+  ): Promise<DiscoveryProviderSearchResult> {
+    const search = request.query.trim();
+    if ([...search].length < 3) {
+      throw new RegistryError(
+        "The Official MCP Registry requires search terms to contain at least 3 characters. This service name is too short to search directly.",
+        undefined,
+        "invalid_query",
+      );
+    }
+    if (request.filters && Object.keys(request.filters).length > 0) {
+      throw new RegistryError(
+        "The Official MCP Registry adapter does not support search filters.",
+        undefined,
+        "invalid_query",
+      );
+    }
+    if (
+      request.pagination?.page !== undefined ||
+      request.pagination?.offset !== undefined
+    ) {
+      throw new RegistryError(
+        "The Official MCP Registry supports cursor pagination only.",
+        undefined,
+        "invalid_query",
+      );
+    }
+    const perPage = request.pagination?.perPage ?? PAGE_SIZE;
+    if (!Number.isSafeInteger(perPage) || perPage < 1) {
+      throw new RegistryError(
+        "Registry page size must be a positive safe integer.",
+        undefined,
+        "invalid_query",
+      );
+    }
+    const page = await this.fetchPage(
+      search,
+      request.pagination?.cursor,
+      perPage,
+    );
+    return {
+      provider: { ...this.metadata, baseUrl: this.baseUrl },
+      candidates: deduplicateCandidates(
+        page.servers
+          .map((record) => normalizeRegistryRecord(record, this.baseUrl))
+          .filter((candidate): candidate is ServerCandidate =>
+            Boolean(candidate),
+          ),
+      ),
+      pagination: {
+        hasMore: Boolean(page.nextCursor),
+        ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+        perPage,
+      },
+      metadata: { version: "latest", pagesFetched: 1 },
+    };
   }
 
   async searchByName(name: string): Promise<ServerCandidate[]> {
@@ -150,11 +231,12 @@ export class OfficialRegistryAdapter {
   private async fetchPage(
     search: string,
     cursor?: string,
+    pageSize = PAGE_SIZE,
   ): Promise<RegistryPage> {
     const url = new URL(REGISTRY_SERVERS_PATH, this.baseUrl);
     url.searchParams.set("search", search);
     url.searchParams.set("version", "latest");
-    url.searchParams.set("limit", String(PAGE_SIZE));
+    url.searchParams.set("limit", String(pageSize));
     if (cursor) url.searchParams.set("cursor", cursor);
 
     return parseRegistryPage(await this.requestJson(url));
@@ -296,7 +378,15 @@ export function normalizeRegistryRecord(
     isRecord(record._meta["io.modelcontextprotocol.registry/official"])
       ? record._meta["io.modelcontextprotocol.registry/official"]
       : undefined;
+  const sourceRecordUrl = version
+    ? `${baseUrl}${REGISTRY_SERVERS_PATH}/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}`
+    : `${baseUrl}${REGISTRY_SERVERS_PATH}?search=${encodeURIComponent(name)}`;
+  const repositoryUrl =
+    isRecord(server.repository) && typeof server.repository.url === "string"
+      ? safeHttpUrl(server.repository.url)
+      : undefined;
   const candidate: ServerCandidate = {
+    candidateId: name,
     name,
     registryIdentifier: name,
     operational: {
@@ -310,9 +400,20 @@ export function normalizeRegistryRecord(
       setupComplexity: "Unknown",
     },
     sourceRegistry: "Official MCP Registry",
-    sourceRecordUrl: version
-      ? `${baseUrl}${REGISTRY_SERVERS_PATH}/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}`
-      : `${baseUrl}${REGISTRY_SERVERS_PATH}?search=${encodeURIComponent(name)}`,
+    sourceRecordUrl,
+    sourceReferences: [
+      {
+        providerId: REGISTRY_PROVIDER_ID,
+        sourceIdentifier: name,
+        sourceRecordUrl,
+        registryIdentifier: name,
+        ...(repositoryUrl ? { repositoryUrl } : {}),
+        ...(packageReferences.length
+          ? { packageIdentifiers: packageReferences }
+          : {}),
+        ...(version ? { version } : {}),
+      },
+    ],
   };
 
   const namespaceSeparator = name.lastIndexOf("/");
@@ -331,10 +432,6 @@ export function normalizeRegistryRecord(
 
   const title = stringField(server.title);
   const description = stringField(server.description);
-  const repositoryUrl =
-    isRecord(server.repository) && typeof server.repository.url === "string"
-      ? safeHttpUrl(server.repository.url)
-      : undefined;
   const websiteUrl = stringField(server.websiteUrl)
     ? safeHttpUrl(stringField(server.websiteUrl)!)
     : undefined;
@@ -344,15 +441,6 @@ export function normalizeRegistryRecord(
   if (repositoryUrl) candidate.repositoryUrl = repositoryUrl;
   if (websiteUrl) candidate.websiteUrl = websiteUrl;
   return candidate;
-}
-
-function deduplicateCandidates(
-  candidates: ServerCandidate[],
-): ServerCandidate[] {
-  const byId = new Map<string, ServerCandidate>();
-  for (const candidate of candidates)
-    byId.set(candidate.registryIdentifier, candidate);
-  return [...byId.values()];
 }
 
 function safeHttpUrl(value: string): string | undefined {

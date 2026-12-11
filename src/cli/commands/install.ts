@@ -7,6 +7,7 @@ import {
   type CandidateSource,
   type DiscoveryMetadata,
 } from "../../discovery/search-service.js";
+import { getCandidateId } from "../../models/server-candidate.js";
 import {
   OfficialRegistryAdapter,
   RegistryError,
@@ -22,7 +23,28 @@ import {
   detectExistingServerMatches,
   type ExistingServerMatch,
 } from "../../installers/existing-server-detection.js";
-import { createInstallPlan } from "../../installers/plan-installer.js";
+import {
+  createInstallPlan,
+  installationConfigurationName,
+} from "../../installers/plan-installer.js";
+import {
+  declaredPythonPackage,
+  planGitHubInstallation,
+  type GitHubInstallPlan,
+} from "../../installers/github-install-plan.js";
+import {
+  inspectPublishedPythonWheel,
+  PyPiReleaseError,
+  type PublishedPythonWheel,
+} from "../../discovery/pypi-release.js";
+import {
+  inspectGitHubRepository,
+  type GitHubInspectionReport,
+} from "../../discovery/github/repository-inspection.js";
+import {
+  isGitHubInspectionInput,
+  type SelectedReference,
+} from "../../discovery/github/repository-resolver.js";
 import { ClaudeCodeAdapter } from "../../installers/claude-code-adapter.js";
 import { resolveClaudeCodeScopeContext } from "../../installers/claude-code-scopes.js";
 import { resolveCopilotScopeContext } from "../../installers/copilot-scopes.js";
@@ -44,11 +66,27 @@ import { safeTerminalText } from "../output.js";
 import {
   findManagedNpm,
   installManagedNpm,
+  installManagedPython,
+  installManagedGitHub,
+  gitHubInstallInvocations,
+  managedGitHubInstallPath,
+  managedGitHubLaunch,
   managedInstallPath,
+  managedPythonInstallPath,
   releaseManagedAssociation,
   updateManagedMetadata,
 } from "../../installers/managed-npm.js";
 import { withFileLock } from "../../installers/file-lock.js";
+import {
+  executeUpstreamOperation,
+  planUpstreamOperation,
+  UnsupportedUpstreamOperationError,
+  UpstreamExecutionError,
+} from "../../installers/upstream-execution.js";
+import {
+  snapshotUpstreamConfiguration,
+  verifyUpstreamConfigurationUnchanged,
+} from "../../installers/upstream-config-snapshot.js";
 import { OperationJournal } from "../../installers/operation-journal.js";
 import {
   ensureConfigBackupLifecycle,
@@ -72,6 +110,7 @@ import type { RegistryInputRequirement } from "../../models/server-candidate.js"
 import type {
   ClientAdapter,
   ExistingServerRegistration,
+  InstallPlan,
   ServerConfiguration,
 } from "../../installers/types.js";
 import { normalizeServerRegistration } from "../../installers/types.js";
@@ -102,21 +141,60 @@ export function registerInstallCommand(
   program: Command,
   source?: CandidateSource,
   candidateSelector: CandidateSelector = selectOne,
+  githubInspector: typeof inspectGitHubRepository = inspectGitHubRepository,
+  pypiInspector: typeof inspectPublishedPythonWheel = inspectPublishedPythonWheel,
 ): void {
   const installCommand = program
-    .command("install <server> <client>")
+    .command("install <server> [client]")
     .description("Install or register an MCP server for one AI client")
     .option(
       "--ephemeral",
       "Use an ephemeral runtime instead of a persistent managed installation",
     )
     .option("--json", "print the operation result as JSON")
+    .option(
+      "--verbose",
+      "show detailed GitHub inspection and installation information",
+    )
     .option("--yes", "explicitly approve the proposed installation")
     .option(
       "--allow-lifecycle-scripts",
       "explicitly allow package installation scripts for a managed or ephemeral npm package",
     )
     .option("--candidate <registry-id>", "select an exact Registry candidate")
+    .option("--component <id>", "select an identified GitHub server component")
+    .option(
+      "--github-source <source>",
+      "choose github or the separately published pypi wheel",
+    )
+    .option(
+      "--allow-unlocked-dependencies",
+      "approve resolving PyPI wheel dependencies without the repository lockfile",
+    )
+    .option(
+      "--upstream-preview <method-id>",
+      "run a documented upstream setup dry-run from the selected PyPI wheel",
+    )
+    .option(
+      "--upstream-method <method-id>",
+      "run a supported documented server-only upstream installation method",
+    )
+    .option(
+      "--approve-upstream-execution",
+      "explicitly approve executing the selected third-party upstream operation",
+    )
+    .option("--client <client>", "target one MCP client")
+    .option("--branch <branch>", "select a GitHub branch")
+    .option("--tag <tag>", "select a GitHub tag")
+    .option("--commit <sha>", "select a GitHub commit")
+    .option(
+      "--dry-run",
+      "show a GitHub installation plan without making changes",
+    )
+    .option(
+      "--allow-repository-build",
+      "explicitly permit Python repository build code",
+    )
     .option("--scope <scope>", "Codex configuration scope: user or project")
     .option("--config <path>", "target one exact Codex config.toml")
     .option(
@@ -127,7 +205,7 @@ export function registerInstallCommand(
       "--source <source>",
       "select an exact source: remote or registry-type:identifier",
     )
-    .action(async (server: string, clientId: string) => {
+    .action(async (server: string, positionalClient?: string) => {
       const stateStore = new InstallationStateStore();
       const journal = new OperationJournal();
       let operationId: string | undefined;
@@ -152,6 +230,9 @@ export function registerInstallCommand(
           ? [PARTIAL_DISCOVERY_WARNING]
           : [];
       let json = false;
+      let verbose = false;
+      let githubReport: GitHubInspectionReport | undefined;
+      let githubPlan: GitHubInstallPlan | undefined;
       let lifecycleScriptsEnabled = false;
       let phase:
         | "resolve"
@@ -163,15 +244,344 @@ export function registerInstallCommand(
         const options = installCommand.opts() as {
           ephemeral?: boolean;
           json?: boolean;
+          verbose?: boolean;
           yes?: boolean;
           allowLifecycleScripts?: boolean;
           candidate?: string;
+          component?: string;
           source?: string;
           scope?: string;
           config?: string;
           codexProfile?: string;
+          client?: string;
+          branch?: string;
+          tag?: string;
+          commit?: string;
+          dryRun?: boolean;
+          allowRepositoryBuild?: boolean;
+          githubSource?: string;
+          allowUnlockedDependencies?: boolean;
+          upstreamPreview?: string;
+          upstreamMethod?: string;
+          approveUpstreamExecution?: boolean;
         };
         json = options.json === true;
+        verbose = options.verbose === true;
+        if (
+          positionalClient &&
+          options.client &&
+          positionalClient.toLowerCase() !== options.client.toLowerCase()
+        )
+          throw new CliError(
+            "INVALID_INPUT",
+            "The positional client and --client disagree.",
+          );
+        let clientId = positionalClient ?? options.client;
+        const github = isGitHubInspectionInput(server);
+        const selectedRefs: SelectedReference[] = [];
+        for (const kind of ["branch", "tag", "commit"] as const) {
+          if (options[kind] !== undefined)
+            selectedRefs.push({ kind, value: options[kind]! });
+        }
+        if (selectedRefs.length > 1)
+          throw new CliError(
+            "INVALID_INPUT",
+            "Choose only one of --branch, --tag, or --commit.",
+          );
+        if (
+          !github &&
+          (selectedRefs.length ||
+            options.dryRun ||
+            options.githubSource ||
+            options.upstreamPreview ||
+            options.upstreamMethod ||
+            options.component)
+        )
+          throw new CliError(
+            "INVALID_INPUT",
+            "GitHub reference, dry-run, and repository-build options require a GitHub repository.",
+          );
+        if (github && (options.candidate || options.source))
+          throw new CliError(
+            "INVALID_INPUT",
+            "--candidate and --source apply only to Registry installations.",
+          );
+        if (
+          github &&
+          options.githubSource !== undefined &&
+          !["github", "pypi"].includes(options.githubSource)
+        )
+          throw new CliError(
+            "INVALID_INPUT",
+            "--github-source must be github or pypi.",
+          );
+        if (options.upstreamMethod && options.upstreamPreview)
+          throw new CliError(
+            "INVALID_INPUT",
+            "Choose either --upstream-preview or --upstream-method.",
+          );
+        if (github) {
+          githubReport = await githubInspector(server, selectedRefs[0]);
+          githubPlan = planGitHubInstallation(githubReport);
+          if (options.component) {
+            if (
+              !githubPlan.componentPlans.some(
+                (component) =>
+                  component.id === options.component &&
+                  component.type === "mcp-server",
+              )
+            )
+              throw new CliError(
+                "INVALID_INPUT",
+                "The selected component is not an identified MCP server package.",
+              );
+            githubPlan = planGitHubInstallation(
+              githubReport,
+              options.component,
+            );
+          } else if (
+            !options.dryRun &&
+            !json &&
+            process.stdin.isTTY &&
+            process.stdout.isTTY
+          ) {
+            const servers = githubPlan.componentPlans.filter(
+              (component) => component.type === "mcp-server",
+            );
+            if (servers.length > 1) {
+              const chosen = await candidateSelector(
+                "Choose one MCP server component:",
+                servers.map((component) => component.id),
+                {
+                  heading: [],
+                  labels: servers.map(
+                    (component) =>
+                      `${component.name} (${component.source.path})`,
+                  ),
+                  details: servers.map((component) => component.eligibility),
+                  footer: [],
+                },
+              );
+              githubPlan = planGitHubInstallation(githubReport, chosen);
+            }
+          }
+          const gitPlan = githubPlan;
+          const declared = declaredPythonPackage(githubReport);
+          let publishedWheel: PublishedPythonWheel | undefined;
+          let publishedError =
+            "No exact declared root Python package version was found.";
+          if (declared) {
+            try {
+              publishedWheel = await pypiInspector(
+                declared.identifier,
+                declared.version,
+              );
+            } catch (error) {
+              if (!(error instanceof PyPiReleaseError)) throw error;
+              publishedError = error.message;
+            }
+          }
+          const publishedPlan = publishedWheel
+            ? planGitHubInstallation(
+                githubReport,
+                gitPlan.selectedComponentId,
+                publishedWheel,
+              )
+            : undefined;
+          const sourceChoices: NonNullable<GitHubInstallPlan["sourceChoices"]> =
+            [
+              {
+                source: "github",
+                available: Boolean(gitPlan.package),
+                status: !gitPlan.package
+                  ? "unsupported"
+                  : gitPlan.securityWarnings.length
+                    ? "available_with_warnings"
+                    : "available",
+                description: `GitHub source at ${gitPlan.commitSha}.`,
+                blockers: gitPlan.blockers ?? [],
+                warnings: gitPlan.securityWarnings,
+              },
+              ...(declared
+                ? [
+                    {
+                      source: "pypi" as const,
+                      available: Boolean(publishedPlan?.package),
+                      status: !publishedPlan
+                        ? ("blocked" as const)
+                        : !publishedPlan.package
+                          ? ("unsupported" as const)
+                          : publishedPlan.securityWarnings.length
+                            ? ("available_with_warnings" as const)
+                            : ("available" as const),
+                      description: `Separately published PyPI ${declared.identifier}==${declared.version}; GitHub equivalence is unverified. Entry point and runtime compatibility are checked during installation.`,
+                      blockers: publishedPlan?.blockers ?? [publishedError],
+                      warnings: publishedPlan?.securityWarnings ?? [],
+                      ...(publishedWheel ? { wheel: publishedWheel } : {}),
+                    },
+                  ]
+                : []),
+            ];
+          let selectedGitHubSource = options.githubSource;
+          if (
+            !selectedGitHubSource &&
+            publishedPlan?.package &&
+            !options.dryRun
+          ) {
+            if (!process.stdin.isTTY || !process.stdout.isTTY || json)
+              throw new CliError(
+                "MISSING_REQUIRED_INPUT",
+                "GitHub source and a separately published PyPI package are different installation sources. Choose --github-source github or --github-source pypi.",
+              );
+            selectedGitHubSource = await candidateSelector(
+              "Choose a source by number (PyPI is not verified as identical to this GitHub revision):",
+              ["pypi", ...(gitPlan.package ? ["github"] : [])],
+              {
+                heading: [],
+                labels: [
+                  `PyPI ${publishedWheel!.name}==${publishedWheel!.version} (recommended)`,
+                  ...(gitPlan.package
+                    ? [`GitHub source at ${gitPlan.commitSha.slice(0, 12)}`]
+                    : []),
+                ],
+                details: [],
+                footer: [],
+              },
+            );
+          }
+          if (options.upstreamMethod && selectedGitHubSource !== "pypi")
+            throw new CliError(
+              "INVALID_INPUT",
+              "--upstream-method requires the selected PyPI source.",
+            );
+          if (
+            options.upstreamMethod &&
+            !options.dryRun &&
+            !options.approveUpstreamExecution
+          )
+            throw new CliError(
+              "MISSING_REQUIRED_INPUT",
+              "Review the upstream operation and explicitly pass --approve-upstream-execution.",
+            );
+          if (
+            options.upstreamPreview &&
+            (!options.dryRun ||
+              selectedGitHubSource !== "pypi" ||
+              !options.allowUnlockedDependencies ||
+              !options.approveUpstreamExecution ||
+              json)
+          )
+            throw new CliError(
+              "INVALID_INPUT",
+              "--upstream-preview requires --dry-run --github-source pypi --allow-unlocked-dependencies --approve-upstream-execution and cannot use --json.",
+            );
+          if (selectedGitHubSource === "pypi") {
+            if (!publishedPlan?.package)
+              throw new CliError(
+                "UNSUPPORTED_OPERATION",
+                `The PyPI alternative is unavailable: ${publishedPlan?.blockers?.join(" ") || publishedError}`,
+              );
+            githubPlan = publishedPlan;
+          }
+          githubPlan.sourceChoices = sourceChoices;
+          if (options.upstreamMethod) {
+            const method = githubPlan.installationMethods?.find(
+              (item) => item.id === options.upstreamMethod,
+            );
+            if (!method || !githubPlan.package?.publishedWheel)
+              throw new CliError(
+                "UNSUPPORTED_OPERATION",
+                "The selected upstream method or PyPI wheel is unavailable.",
+              );
+            const directory = managedGitHubInstallPath(githubPlan.package);
+            try {
+              githubPlan.upstreamOperation = planUpstreamOperation(
+                method,
+                githubPlan.package,
+                managedGitHubLaunch(githubPlan.package, directory).command,
+                directory,
+              );
+              githubPlan.installationMethods =
+                githubPlan.installationMethods?.map((item) =>
+                  item.id === method.id
+                    ? {
+                        ...item,
+                        execution: {
+                          status: "supported",
+                          reason:
+                            "Supported as an explicitly approved server-only operation; effects remain unverified and are not automatically reversible.",
+                        },
+                      }
+                    : item,
+                );
+            } catch (error) {
+              if (error instanceof UnsupportedUpstreamOperationError)
+                throw new CliError("UNSUPPORTED_OPERATION", error.message);
+              throw error;
+            }
+          }
+          if (options.ephemeral)
+            throw new CliError(
+              "UNSUPPORTED_OPERATION",
+              "Temporary GitHub evaluation is not yet available because process-tree and cache cleanup cannot be guaranteed.",
+            );
+          if (options.upstreamPreview) {
+            const method = githubPlan.installationMethods?.find(
+              (item) => item.id === options.upstreamPreview,
+            );
+            if (!method || !githubPlan.package?.publishedWheel)
+              throw new CliError(
+                "UNSUPPORTED_OPERATION",
+                "The selected upstream method or PyPI wheel is unavailable.",
+              );
+            console.log(
+              `Running upstream preview from the separate PyPI ${githubPlan.package.publishedWheel.name}==${githubPlan.package.publishedWheel.version} wheel; it is not verified as the inspected GitHub revision.`,
+            );
+            console.log(
+              `Documented method: ${safeTerminalText(method.command, method.command.length)}; requested option: --dry-run.`,
+            );
+            console.log(
+              "This executes third-party code with your permissions. It can read or change files despite --dry-run, and may inspect multiple clients. Dependencies are unlocked; no external integration is verified.",
+            );
+            const { runUpstreamPreview } =
+              await import("../../installers/upstream-preview.js");
+            await runUpstreamPreview(method, githubPlan.package);
+            console.log(
+              "Upstream preview finished; MCPGet has not verified its proposed changes or integration.",
+            );
+            return;
+          }
+          if (!clientId && (options.dryRun || !githubPlan.package)) {
+            printGitHubPlan(
+              githubPlan,
+              githubReport,
+              undefined,
+              json,
+              verbose,
+              options.dryRun === true,
+              githubPlan.package?.type === "npm" &&
+                options.allowLifecycleScripts === true,
+            );
+            if (!options.dryRun)
+              process.exitCode = EXIT_CODES.unsupportedOperation;
+            return;
+          }
+        }
+        if (!clientId) {
+          if (!github || !process.stdin.isTTY || !process.stdout.isTTY)
+            throw new CliError(
+              "MISSING_REQUIRED_INPUT",
+              "Choose an MCP client using the positional argument or --client.",
+            );
+          clientId = await candidateSelector("Choose an MCP client:", [
+            "claude",
+            "claude-code",
+            "copilot-vscode",
+            "copilot-cli",
+            "codex",
+            "cursor",
+          ]);
+        }
         const isClaudeCode = clientId.toLowerCase() === "claude-code";
         const isCopilot =
           clientId.toLowerCase() === "copilot-vscode" ||
@@ -322,16 +732,41 @@ export function registerInstallCommand(
             );
           adapter = getClientAdapter(clientId);
         }
-        const candidate = await resolve(
-          server,
-          options.candidate,
-          source,
-          candidateSelector,
-          (metadata) => {
-            discoveryMetadata = metadata;
-          },
-          !json,
-        );
+        if (
+          githubPlan &&
+          githubReport &&
+          (options.dryRun || !githubPlan.package)
+        ) {
+          printGitHubPlan(
+            githubPlan,
+            githubReport,
+            adapter,
+            json,
+            verbose,
+            options.dryRun === true,
+            githubPlan.package?.type === "npm" &&
+              options.allowLifecycleScripts === true,
+          );
+          if (!options.dryRun)
+            process.exitCode = EXIT_CODES.unsupportedOperation;
+          return;
+        }
+        const githubInstallPlan =
+          githubReport && githubPlan
+            ? makeGitHubInstallPlan(githubReport, githubPlan)
+            : undefined;
+        const candidate =
+          githubInstallPlan?.candidate ??
+          (await resolve(
+            server,
+            options.candidate,
+            source,
+            candidateSelector,
+            (metadata) => {
+              discoveryMetadata = metadata;
+            },
+            !json,
+          ));
         const sourceOptions = [
           ...(candidate.operational.remoteEndpoints.some((endpoint) =>
             endpoint.startsWith("https://"),
@@ -366,20 +801,22 @@ export function registerInstallCommand(
             sourceOptions,
           );
         }
-        const plan = createInstallPlan(
-          candidate,
-          undefined,
-          selectedSource,
-          options.ephemeral === true,
-          options.allowLifecycleScripts === true,
-        );
+        const plan =
+          githubInstallPlan ??
+          createInstallPlan(
+            candidate,
+            undefined,
+            selectedSource,
+            options.ephemeral === true,
+            options.allowLifecycleScripts === true,
+          );
         if (adapter.id === "claude" && plan.entry.url)
           throw new Error(
             "Claude remote MCP connectors are managed in Claude settings; MCPGet will not edit an undocumented remote configuration. Add the endpoint in Claude’s custom connectors UI.",
           );
         record = createInstallationRecord({
-          id: candidate.registryIdentifier,
-          serverIdentifier: candidate.registryIdentifier,
+          id: getCandidateId(candidate),
+          serverIdentifier: getCandidateId(candidate),
           displayName: candidate.title ?? candidate.name,
           client: adapter.id,
           source: plan.method,
@@ -387,6 +824,53 @@ export function registerInstallCommand(
           configName: plan.entry.name,
           configPath: adapter.configPath(),
           configScope: adapter.configScope(),
+          ...(githubReport &&
+          githubPlan?.package &&
+          (githubPlan.profile === "Standard Python" ||
+            githubPlan.profile === "Standard Node.js")
+            ? {
+                github: {
+                  repositoryUrl: githubReport.repository.url,
+                  owner: githubReport.repository.owner,
+                  repository: githubReport.repository.name,
+                  selectedReference: githubReport.selectedReference,
+                  commitSha: githubReport.commitSha,
+                  profile: githubPlan.profile,
+                  ...(githubPlan.package.publishedWheel
+                    ? { publishedWheel: githubPlan.package.publishedWheel }
+                    : {}),
+                  manualActions: githubPlan.manualActions,
+                  ...(githubPlan.selectedComponentId
+                    ? { selectedComponentId: githubPlan.selectedComponentId }
+                    : {}),
+                  componentPlans: structuredClone(githubPlan.componentPlans),
+                  componentRelationships: structuredClone(
+                    githubPlan.relationships,
+                  ),
+                  components: [
+                    ...githubPlan.components.map((component) => {
+                      const manual = /addon|extension|Container|script/i.test(
+                        component.value,
+                      );
+                      return {
+                        name: component.value,
+                        automation: manual
+                          ? ("manual" as const)
+                          : ("automated" as const),
+                        status: manual
+                          ? ("manual" as const)
+                          : ("pending" as const),
+                      };
+                    }),
+                    {
+                      name: "MCP client configuration",
+                      automation: "automated" as const,
+                      status: "pending" as const,
+                    },
+                  ],
+                },
+              }
+            : {}),
           ...(claudeCodeProjectRoot
             ? { projectRoot: claudeCodeProjectRoot }
             : {}),
@@ -397,10 +881,14 @@ export function registerInstallCommand(
         }
         if (plan.strategy === "managed" && plan.packageIdentifier) {
           record.packageIdentifier = plan.packageIdentifier;
-          record.installationPath = managedInstallPath(
-            plan.packageIdentifier,
-            plan.packageVersion,
-          );
+          record.installationPath = githubPlan?.package
+            ? managedGitHubInstallPath(githubPlan.package)
+            : plan.packageType === "pypi"
+              ? managedPythonInstallPath(
+                  plan.packageIdentifier,
+                  plan.packageVersion,
+                )
+              : managedInstallPath(plan.packageIdentifier, plan.packageVersion);
         }
         const detectionAdapters =
           adapter.id === "codex"
@@ -436,7 +924,7 @@ export function registerInstallCommand(
                   ]
                 : [adapter];
         const initialMatches = await findExistingMatches(
-          candidate.registryIdentifier,
+          getCandidateId(candidate),
           plan.entry,
           plan.packageIdentifier,
           detectionAdapters,
@@ -512,14 +1000,29 @@ export function registerInstallCommand(
             }
           }
         }
-        const current = await preflightClientConfiguration(adapter, journal);
+        const current = githubPlan
+          ? await readCurrentConfiguration(adapter)
+          : await preflightClientConfiguration(adapter, journal);
         const priorRecord = await stateStore.get(
-          candidate.registryIdentifier,
+          getCandidateId(candidate),
           adapter.id,
           adapter.configPath(),
         );
+        if (
+          record.github &&
+          priorRecord?.github?.repositoryUrl === record.github.repositoryUrl &&
+          priorRecord.github.upstreamExecutions
+        )
+          record.github.upstreamExecutions = structuredClone(
+            priorRecord.github.upstreamExecutions,
+          );
         let confirmationVersion = plan.packageVersion;
-        if (plan.strategy === "managed" && plan.packageIdentifier) {
+        if (
+          !githubPlan &&
+          plan.strategy === "managed" &&
+          plan.packageIdentifier &&
+          plan.packageType === "npm"
+        ) {
           const existingManaged = await findManagedNpm(
             plan.packageIdentifier,
             plan.packageVersion,
@@ -556,12 +1059,62 @@ export function registerInstallCommand(
               ]
             : []),
         ];
+        if (githubPlan?.package) {
+          confirmationDetails.push(
+            `${githubPlan.package.publishedWheel ? "Repository inspection commit" : "Pinned commit"}: ${githubPlan.commitSha}`,
+            `GitHub profile: ${githubPlan.profile}`,
+            ...(githubPlan.sourceChoices ?? []).map(
+              (choice) =>
+                `Installation choice: ${choice.source} (${choice.available ? "available" : "unavailable"}): ${safeTerminalText(choice.description, 300)}`,
+            ),
+            ...(githubPlan.package.publishedWheel
+              ? [
+                  `Selected PyPI wheel: ${githubPlan.package.publishedWheel.filename}; SHA-256 ${githubPlan.package.publishedWheel.sha256}.`,
+                  `Python requirement: ${githubPlan.package.publishedWheel.requiresPython ?? "not declared"}; interpreter compatibility is checked during installation.`,
+                  `Declared PyPI dependencies: ${githubPlan.package.publishedWheel.dependencies.join(", ") || "none"}.`,
+                ]
+              : []),
+            `Planned client command: ${safeTerminalText(plan.entry.command ?? "", 500)} ${(plan.entry.args ?? []).map((arg) => safeTerminalText(arg, 500)).join(" ")}`,
+            ...gitHubInstallInvocations(
+              record.installationPath!,
+              githubPlan.package,
+              options.allowLifecycleScripts === true,
+            ).map(
+              (invocation) =>
+                `Planned package command: ${safeTerminalText(invocation.command, 500)} ${invocation.args.map((arg) => safeTerminalText(arg, 500)).join(" ")}`,
+            ),
+            ...(githubPlan.upstreamOperation
+              ? [
+                  `Upstream operation: ${safeTerminalText(githubPlan.upstreamOperation.command, 500)} ${githubPlan.upstreamOperation.args.map((arg) => safeTerminalText(arg, 500)).join(" ")}`,
+                  `Upstream working directory: ${safeTerminalText(githubPlan.upstreamOperation.cwd, 500)}; environment names: ${githubPlan.upstreamOperation.environmentNames.join(", ")}.`,
+                  "Upstream code runs with your permissions, is not sandboxed, and its changes cannot be automatically rolled back.",
+                ]
+              : []),
+            ...githubPlan.securityWarnings.map(
+              (warning) =>
+                `Security warning: ${safeTerminalText(warning, 240)}`,
+            ),
+            ...githubPlan.manualActions.map(
+              (action) => `Manual action: ${safeTerminalText(action, 240)}`,
+            ),
+            ...(verbose ? githubPlan.environmentVariables : []).map(
+              (input) =>
+                `Environment variable (requiredness unknown): ${safeTerminalText(input.value, 80)}`,
+            ),
+          );
+        }
         if (plan.strategy === "managed" && plan.packageIdentifier) {
           confirmationDetails.push(
             `Package: ${safeTerminalText(plan.packageIdentifier)}`,
             `Version: ${confirmationVersion ? safeTerminalText(confirmationVersion) : "latest; resolved version will be recorded"}`,
             `Installation location: ${safeTerminalText(record.installationPath!)}`,
-            `Package installation scripts: ${options.allowLifecycleScripts ? "enabled by explicit --allow-lifecycle-scripts approval" : "disabled by default"}.`,
+            githubPlan?.package?.publishedWheel
+              ? "PyPI wheel-only installation: dependencies are unlocked; package code may run during server verification."
+              : githubPlan?.package?.type === "python"
+                ? "Python build backend can execute repository code."
+                : plan.packageType === "pypi"
+                  ? "Python package installation can execute build code."
+                  : `Package installation scripts: ${options.allowLifecycleScripts ? "enabled by explicit --allow-lifecycle-scripts approval" : "disabled by default"}.`,
           );
         } else if (plan.strategy === "ephemeral" && plan.packageIdentifier) {
           confirmationDetails.push(
@@ -588,47 +1141,16 @@ export function registerInstallCommand(
           confirmationDetails.push(
             `Explicit ephemeral execution requested: ${plan.entry.command} ${(plan.entry.args ?? []).join(" ")}`,
           );
-        if (!json) console.log(confirmationDetails.join("\n"));
-        if (!options.yes) {
-          if (!process.stdin.isTTY || !process.stdout.isTTY) {
-            throw new CliError(
-              "MISSING_REQUIRED_INPUT",
-              "Non-interactive installation requires explicit --yes approval.",
-            );
-          }
-          if (
-            !(await confirm(
-              "Continue? [y/N] ",
-              json ? process.stderr : process.stdout,
-            ))
-          ) {
-            if (!json) console.log("Cancelled; no changes made.");
-            else
-              printJson(
-                failureResponse(
-                  "install",
-                  new CliError(
-                    "CANCELLED",
-                    "Installation was cancelled. No changes were made.",
-                  ),
-                  discoveryWarnings(),
-                ),
-              );
-            process.exitCode = EXIT_CODES.cancelled;
-            return;
-          }
+        if (!json && verbose) {
+          console.log(confirmationDetails.join("\n"));
+          if (githubPlan && githubReport)
+            printDetailedGitHubData({
+              plan: githubPlan,
+              inspectionReport: githubReport,
+            });
         }
-        lifecycleScriptsEnabled = options.allowLifecycleScripts === true;
-        if (
-          lifecycleScriptsEnabled &&
-          plan.strategy !== "managed" &&
-          !(plan.strategy === "ephemeral" && plan.packageType === "npm")
-        ) {
-          throw new CliError(
-            "UNSUPPORTED_OPERATION",
-            "--allow-lifecycle-scripts is supported only for npm installations.",
-          );
-        }
+        lifecycleScriptsEnabled =
+          plan.packageType === "npm" && options.allowLifecycleScripts === true;
         record.lifecycleScriptsEnabled = lifecycleScriptsEnabled;
         phase = "installation";
         await ensureClientConfigurationLifecycle(adapter, journal);
@@ -649,16 +1171,33 @@ export function registerInstallCommand(
         });
         operationId = operation.id;
         record.states.install_confirmed = completed(
-          "User approved the proposed server source and target client.",
+          "Installation requested for the selected server source and target client.",
         );
         await stateStore.put(record);
         if (plan.strategy === "managed" && plan.packageIdentifier) {
-          const installed = await installManagedNpm(
-            plan.packageIdentifier,
-            plan.packageVersion,
-            180_000,
-            { allowLifecycleScripts: lifecycleScriptsEnabled },
-          );
+          const installed = githubPlan?.package
+            ? await installManagedGitHub(githubPlan.package, 180_000, {
+                allowLifecycleScripts: lifecycleScriptsEnabled,
+                allowRepositoryBuild:
+                  githubPlan.package.type === "python" &&
+                  !githubPlan.package.publishedWheel,
+                ...(githubPlan.package.publishedWheel
+                  ? {
+                      allowUnlockedDependencies: true,
+                    }
+                  : {}),
+              })
+            : plan.packageType === "pypi"
+              ? await installManagedPython(
+                  plan.packageIdentifier,
+                  plan.packageVersion,
+                )
+              : await installManagedNpm(
+                  plan.packageIdentifier,
+                  plan.packageVersion,
+                  180_000,
+                  { allowLifecycleScripts: lifecycleScriptsEnabled },
+                );
           record.installationPath = installed.directory;
           record.packageIdentifier = installed.packageIdentifier;
           record.installedVersion = installed.installedVersion;
@@ -668,6 +1207,24 @@ export function registerInstallCommand(
           record.states.installed = completed(
             `${installed.reused ? "Reused" : "Installed"} ${installed.packageIdentifier}@${installed.installedVersion} in MCPGet's managed directory.`,
           );
+          if (record.github)
+            for (const component of record.github.components)
+              if (
+                component.automation === "automated" &&
+                ["MCP server", "Node.js package", "Python package"].includes(
+                  component.name,
+                )
+              )
+                component.status = "installed";
+          const serverComponent = record.github?.componentPlans?.find(
+            (component) => component.id === record?.github?.selectedComponentId,
+          );
+          if (serverComponent) {
+            serverComponent.status = "installed";
+            serverComponent.lifecycleStatus = "installed";
+            serverComponent.verification.packageInstallation = "verified";
+            serverComponent.verification.executableAvailability = "verified";
+          }
           await journal.advance(operation.id, "package_installed");
           plan.entry.command = installed.command;
           plan.entry.args = installed.args;
@@ -680,6 +1237,90 @@ export function registerInstallCommand(
           });
           await journal.advance(operation.id, "association_reserved");
           await stateStore.put(record);
+          if (githubPlan?.upstreamOperation) {
+            const upstream = githubPlan.upstreamOperation;
+            const wheel = githubPlan.package?.publishedWheel;
+            if (
+              !record.github?.selectedComponentId ||
+              !wheel ||
+              installed.command !== upstream.command ||
+              installed.directory !== upstream.cwd ||
+              installed.args.length
+            )
+              throw new Error(
+                "The installed executable does not match the approved upstream operation.",
+              );
+            const snapshot = await snapshotUpstreamConfiguration(
+              adapter.configPath(),
+              operation.id,
+            );
+            const execution: NonNullable<
+              NonNullable<InstallationRecord["github"]>["upstreamExecutions"]
+            >[number] = {
+              methodId: upstream.methodId,
+              componentId: record.github.selectedComponentId,
+              operationId: operation.id,
+              source: {
+                type: "pypi",
+                package: wheel.name,
+                version: wheel.version,
+                sha256: wheel.sha256,
+                inspectionCommit: githubPlan.commitSha,
+              },
+              command: upstream.command,
+              args: upstream.args,
+              cwd: upstream.cwd,
+              environmentNames: upstream.environmentNames,
+              approval: "explicit",
+              status: "running",
+              startedAt: new Date().toISOString(),
+              ...(snapshot.backupPath
+                ? { configBackupPath: snapshot.backupPath }
+                : {}),
+            };
+            record.github.upstreamExecutions ??= [];
+            record.github.upstreamExecutions.push(execution);
+            await stateStore.put(record);
+            try {
+              const result = await executeUpstreamOperation(upstream);
+              Object.assign(execution, {
+                exitCode: result.exitCode,
+                stdoutBytes: result.stdoutBytes,
+                stderrBytes: result.stderrBytes,
+                stdoutTruncated: result.stdoutTruncated,
+                stderrTruncated: result.stderrTruncated,
+              });
+              await verifyUpstreamConfigurationUnchanged(
+                adapter.configPath(),
+                snapshot,
+              );
+              execution.status = "completed";
+              execution.finishedAt = new Date().toISOString();
+              await stateStore.put(record);
+            } catch (error) {
+              if (error instanceof UpstreamExecutionError)
+                Object.assign(execution, {
+                  exitCode: error.result.exitCode,
+                  stdoutBytes: error.result.stdoutBytes,
+                  stderrBytes: error.result.stderrBytes,
+                  stdoutTruncated: error.result.stdoutTruncated,
+                  stderrTruncated: error.result.stderrTruncated,
+                });
+              execution.status =
+                error instanceof UpstreamExecutionError &&
+                error.result.exitCode === null
+                  ? "interrupted"
+                  : "failed";
+              execution.finishedAt = new Date().toISOString();
+              await stateStore.put(record);
+              const reason =
+                error instanceof Error ? error.message : "Unknown failure.";
+              throw new Error(
+                `Upstream operation failed: ${reason} External changes cannot be automatically reversed; review the retained backup and recovery journal.`,
+                { cause: error },
+              );
+            }
+          }
         }
         const requiredInputs = mergeRequiredInputs(
           candidate.operational.configurationInputs,
@@ -845,10 +1486,13 @@ export function registerInstallCommand(
         }
         let verification: McpVerificationResult;
         phase = "verification";
-        const setupPending =
+        const credentialSetupPending =
           credentials.skipped.length > 0 ||
           credentials.unsupported.length > 0 ||
           credentials.oauth.length > 0;
+        const integrationSetupPending =
+          (githubPlan?.manualActions.length ?? 0) > 0;
+        const setupPending = credentialSetupPending || integrationSetupPending;
         if (credentials.skipped.length || credentials.unsupported.length) {
           verification = {
             status: "initialization_failed",
@@ -898,6 +1542,7 @@ export function registerInstallCommand(
                     "OAuth setup is required through the client/server workflow.",
                   ]
                 : []),
+              ...(githubPlan?.manualActions ?? []),
             ].join(" "),
             at: new Date().toISOString(),
           };
@@ -963,6 +1608,18 @@ export function registerInstallCommand(
             at: new Date().toISOString(),
           };
         } else if (verification.status === "connection_verified") {
+          const serverComponent = record.github?.componentPlans?.find(
+            (component) => component.id === record?.github?.selectedComponentId,
+          );
+          if (serverComponent)
+            serverComponent.verification.mcpInitialization = "verified";
+          if (record.github)
+            for (const component of record.github.components)
+              if (
+                component.automation === "automated" &&
+                component.name === "MCP server"
+              )
+                component.status = "verified";
           record.states.startup_verified = plan.entry.url
             ? {
                 status: "not_applicable",
@@ -988,6 +1645,11 @@ export function registerInstallCommand(
             at: new Date().toISOString(),
           };
         } else {
+          const serverComponent = record.github?.componentPlans?.find(
+            (component) => component.id === record?.github?.selectedComponentId,
+          );
+          if (serverComponent)
+            serverComponent.verification.mcpInitialization = "failed";
           record.states.startup_verified = plan.entry.url
             ? {
                 status: "not_applicable",
@@ -1015,7 +1677,7 @@ export function registerInstallCommand(
         await withFileLock(adapter.configPath(), async () => {
           const currentAtCommit = await readCurrentConfiguration(adapter);
           const matchesAtCommit = await findExistingMatches(
-            candidate.registryIdentifier,
+            getCandidateId(candidate),
             plan.entry,
             plan.packageIdentifier,
             detectionAdapters,
@@ -1042,7 +1704,7 @@ export function registerInstallCommand(
               `Configuration changed during installation; new possible or conflicting registrations were found. Rerun after reviewing them: ${formatExistingMatches(unapprovedNewMatches)}`,
             );
           const priorRecordAtCommit = await stateStore.get(
-            candidate.registryIdentifier,
+            getCandidateId(candidate),
             adapter.id,
             adapter.configPath(),
           );
@@ -1086,6 +1748,21 @@ export function registerInstallCommand(
             installRecord.states.configured = completed(
               verificationResult.detail,
             );
+            const serverComponent = installRecord.github?.componentPlans?.find(
+              (component) =>
+                component.id === installRecord.github?.selectedComponentId,
+            );
+            if (serverComponent)
+              serverComponent.lifecycleStatus =
+                serverComponent.verification.mcpInitialization === "verified"
+                  ? "verified"
+                  : serverComponent.verification.mcpInitialization === "failed"
+                    ? "failed"
+                    : "configured";
+            const configComponent = installRecord.github?.components.find(
+              (component) => component.name === "MCP client configuration",
+            );
+            if (configComponent) configComponent.status = "verified";
             if (
               adapter.id === "claude-code" &&
               adapter.configScope() === "project"
@@ -1105,7 +1782,7 @@ export function registerInstallCommand(
             }
             if (operationId)
               await journal.advance(operationId, "configuration_written");
-            if (credentialSetupComplete) {
+            if (credentialSetupComplete && !githubPlan?.manualActions.length) {
               installRecord.states.setup_required = completed(
                 `Required environment configuration independently verified for: ${suppliedRequiredNames.join(", ")}.`,
               );
@@ -1187,12 +1864,13 @@ export function registerInstallCommand(
                   "Codex reported that its OAuth login flow completed; authentication with the MCP server was not independently verified.",
                 at: new Date().toISOString(),
               };
-              record.states.setup_required = {
-                status: "not_verified",
-                detail:
-                  "Codex reported OAuth login completion; MCPGet has not independently confirmed authentication with the server.",
-                at: new Date().toISOString(),
-              };
+              if (!githubPlan?.manualActions.length)
+                record.states.setup_required = {
+                  status: "not_verified",
+                  detail:
+                    "Codex reported OAuth login completion; MCPGet has not independently confirmed authentication with the server.",
+                  at: new Date().toISOString(),
+                };
               record.states.connection_verified = {
                 status: "not_verified",
                 detail:
@@ -1221,7 +1899,16 @@ export function registerInstallCommand(
           ...credentials.skipped,
           ...credentials.unsupported,
         ];
-        if (setupPending) {
+        const externalIntegration = hasExternalIntegration(record);
+        const completionWarnings = [
+          ...discoveryWarnings(),
+          ...(integrationSetupPending
+            ? [
+                `The MCP server was installed and configured, but manual setup remains pending${externalIntegration ? " and external integration has not been verified" : ""}.`,
+              ]
+            : []),
+        ];
+        if (credentialSetupPending) {
           const setupMessage = [
             incompleteCredentialNames.length
               ? `Missing required setup: ${incompleteCredentialNames.join(", ")}.`
@@ -1229,6 +1916,7 @@ export function registerInstallCommand(
             credentials.oauth.length
               ? `OAuth setup remains required: ${credentials.oauth.join(", ")}.`
               : "",
+            ...(githubPlan?.manualActions ?? []),
           ]
             .filter(Boolean)
             .join(" ");
@@ -1246,19 +1934,26 @@ export function registerInstallCommand(
                     record,
                     discoveryMetadata,
                     credentialProvision,
+                    githubReport,
+                    githubPlan,
                   ),
                 },
               ),
             );
           } else {
-            console.log(`\n${reportStates(record)}`);
+            console.log(`\n${reportStates(record, verbose, githubPlan)}`);
           }
           process.exitCode = EXIT_CODES.missingRequiredInput;
           return;
         }
-        if (verification.status !== "connection_verified") {
+        if (
+          verification.status !== "connection_verified" ||
+          (!plan.entry.url && !verification.startupVerified)
+        ) {
           const verificationMessage =
-            verification.detail || "MCP verification did not complete.";
+            verification.status === "connection_verified"
+              ? "The MCP server process did not start."
+              : verification.detail || "MCP verification did not complete.";
           record.lastError = verificationMessage;
           await stateStore.put(record);
           if (operationId) await journal.complete(operationId);
@@ -1267,18 +1962,20 @@ export function registerInstallCommand(
               failureResponse(
                 "install",
                 new CliError("OPERATIONAL_FAILURE", verificationMessage),
-                discoveryWarnings(),
+                completionWarnings,
                 {
                   record: installJsonData(
                     record,
                     discoveryMetadata,
                     credentialProvision,
+                    githubReport,
+                    githubPlan,
                   ),
                 },
               ),
             );
           } else {
-            console.log(`\n${reportStates(record)}`);
+            console.log(`\n${reportStates(record, verbose, githubPlan)}`);
           }
           process.exitCode = EXIT_CODES.operationalFailure;
           return;
@@ -1287,12 +1984,18 @@ export function registerInstallCommand(
           printJson(
             successResponse(
               "install",
-              installJsonData(record, discoveryMetadata, credentialProvision),
-              discoveryWarnings(),
+              installJsonData(
+                record,
+                discoveryMetadata,
+                credentialProvision,
+                githubReport,
+                githubPlan,
+              ),
+              completionWarnings,
             ),
           );
         } else {
-          console.log(`\n${reportStates(record)}`);
+          console.log(`\n${reportStates(record, verbose, githubPlan)}`);
         }
       } catch (error) {
         if (error instanceof CredentialPromptCancelled) {
@@ -1304,7 +2007,7 @@ export function registerInstallCommand(
               at: new Date().toISOString(),
             };
             await stateStore.put(record);
-            if (!json) console.log(reportStates(record));
+            if (!json) console.log(reportStates(record, verbose, githubPlan));
           }
           if (json) {
             printJson(
@@ -1321,11 +2024,15 @@ export function registerInstallCommand(
                         record,
                         discoveryMetadata,
                         credentialProvision,
+                        githubReport,
+                        githubPlan,
                       ),
                     }
-                  : discoveryMetadata?.status === "partial"
-                    ? { discovery: discoveryMetadata }
-                    : undefined,
+                  : githubPlan && githubReport
+                    ? { githubPlan, inspectionReport: githubReport }
+                    : discoveryMetadata?.status === "partial"
+                      ? { discovery: discoveryMetadata }
+                      : undefined,
               ),
             );
           } else {
@@ -1355,6 +2062,15 @@ export function registerInstallCommand(
                 detail: message,
                 at: new Date().toISOString(),
               };
+              const serverComponent = record.github?.componentPlans?.find(
+                (component) =>
+                  component.id === record?.github?.selectedComponentId,
+              );
+              if (serverComponent) {
+                serverComponent.status = "failed";
+                serverComponent.lifecycleStatus = "failed";
+                serverComponent.verification.packageInstallation = "failed";
+              }
             } else if (
               phase === "verification" &&
               record.states.connection_verified.status !== "failed"
@@ -1364,6 +2080,14 @@ export function registerInstallCommand(
                 detail: "MCP verification did not complete.",
                 at: new Date().toISOString(),
               };
+              const serverComponent = record.github?.componentPlans?.find(
+                (component) =>
+                  component.id === record?.github?.selectedComponentId,
+              );
+              if (serverComponent) {
+                serverComponent.lifecycleStatus = "failed";
+                serverComponent.verification.mcpInitialization = "failed";
+              }
             } else if (
               phase === "configuration" &&
               record.states.configured.status !== "completed"
@@ -1373,11 +2097,17 @@ export function registerInstallCommand(
                 detail: message,
                 at: new Date().toISOString(),
               };
+              const serverComponent = record.github?.componentPlans?.find(
+                (component) =>
+                  component.id === record?.github?.selectedComponentId,
+              );
+              if (serverComponent) serverComponent.lifecycleStatus = "failed";
             }
           }
           if (record.states.install_confirmed.status === "completed")
             await stateStore.put(record).catch(() => undefined);
-          if (!json) console.error(reportStates(record));
+          if (!json && verbose)
+            console.error(reportStates(record, true, githubPlan));
         }
         const cliError =
           error instanceof CliError
@@ -1415,21 +2145,30 @@ export function registerInstallCommand(
                       record,
                       discoveryMetadata,
                       credentialProvision,
+                      githubReport,
+                      githubPlan,
                     ),
                   }
-                : discoveryMetadata?.status === "partial"
-                  ? { discovery: discoveryMetadata }
-                  : undefined,
+                : githubPlan && githubReport
+                  ? { githubPlan, inspectionReport: githubReport }
+                  : discoveryMetadata?.status === "partial"
+                    ? { discovery: discoveryMetadata }
+                    : undefined,
             ),
           );
-        } else if (!(
-          record &&
-          phase === "configuration" &&
-          record.states.configured.status === "failed"
-        )) {
+        } else {
           console.error(
-            `${phase === "configuration" ? "Configuration failed" : "Install failed"}: ${safeTerminalText(message)}`,
+            `Installation failed.\nReason: ${safeTerminalText(message)}`,
           );
+          if (!record && githubPlan && verbose) {
+            for (const warning of githubPlan.securityWarnings)
+              console.error(
+                `Security warning: ${safeTerminalText(warning, warning.length)}`,
+              );
+            console.error(
+              "No installation changes were made and no repository code was executed.",
+            );
+          }
         }
         process.exitCode =
           isManagedNpmCancelledError(error) && error.signal === "SIGTERM"
@@ -1437,6 +2176,323 @@ export function registerInstallCommand(
             : exitCodeForError(cliError);
       }
     });
+}
+
+function makeGitHubInstallPlan(
+  report: GitHubInspectionReport,
+  github: GitHubInstallPlan,
+): InstallPlan {
+  if (!github.package)
+    throw new CliError(
+      "UNSUPPORTED_OPERATION",
+      "This repository requires manual-assisted installation.",
+    );
+  const candidate: ServerCandidate = {
+    name: `${report.repository.owner}/${report.repository.name}`,
+    title: report.repository.name,
+    repositoryUrl: report.repository.url,
+    sourceRegistry: "GitHub",
+    sourceRecordUrl: report.repository.url,
+    mcpClassification: report.classification,
+    operational: {
+      deploymentModels: ["Local package"],
+      transports: ["stdio"],
+      packages: [],
+      remoteEndpoints: [],
+      configurationInputs: [],
+      authentication: "Unknown",
+      clientCompatibility: "Unknown",
+      setupComplexity: "Unknown",
+    },
+  };
+  const directory = managedGitHubInstallPath(github.package);
+  return {
+    candidate,
+    entry: {
+      name: installationConfigurationName(report.repository.name),
+      ...managedGitHubLaunch(github.package, directory),
+    },
+    requiresExecutionConsent: true,
+    method: github.package.publishedWheel
+      ? `PyPI ${github.package.publishedWheel.name}==${github.package.publishedWheel.version}; GitHub inspection ${report.repository.url} at ${report.commitSha} (artifact equivalence unverified)`
+      : `GitHub ${report.repository.url} at ${report.commitSha}`,
+    packageIdentifier: github.package.identifier,
+    ...(github.package.declaredVersion
+      ? { packageVersion: github.package.declaredVersion }
+      : {}),
+    packageType: github.package.type === "npm" ? "npm" : "pypi",
+    strategy: "managed",
+  };
+}
+
+function printGitHubPlan(
+  plan: GitHubInstallPlan,
+  report: GitHubInspectionReport,
+  adapter: ClientAdapter | undefined,
+  json: boolean,
+  verbose: boolean,
+  dryRun: boolean,
+  allowLifecycleScripts: boolean,
+): void {
+  const directory = plan.package
+    ? managedGitHubInstallPath(plan.package)
+    : undefined;
+  const entry =
+    plan.package && directory
+      ? {
+          name: installationConfigurationName(plan.repository.name),
+          ...managedGitHubLaunch(plan.package, directory),
+        }
+      : undefined;
+  const commands =
+    plan.package && directory
+      ? gitHubInstallInvocations(directory, plan.package, allowLifecycleScripts)
+      : [];
+  const result = {
+    mode: "github-install-plan",
+    ...plan,
+    inspectionReport: report,
+    dryRun,
+    changesApplied: false,
+    target: adapter
+      ? {
+          client: adapter.id,
+          scope: adapter.configScope(),
+          configPath: adapter.configPath(),
+        }
+      : { client: "not selected" },
+    installationPath: directory,
+    proposedConfiguration: entry,
+    commands,
+    approvals: [
+      ...(plan.upstreamOperation
+        ? ["Explicit approval is required for the selected upstream operation."]
+        : []),
+      ...(allowLifecycleScripts
+        ? [
+            "npm lifecycle scripts are explicitly enabled and can execute arbitrary code.",
+          ]
+        : ["npm lifecycle scripts are disabled unless explicitly enabled."]),
+    ],
+  };
+  if (json) {
+    printJson(
+      dryRun
+        ? successResponse("install", result, plan.securityWarnings)
+        : failureResponse(
+            "install",
+            new CliError(
+              "UNSUPPORTED_OPERATION",
+              "This repository requires manual-assisted installation; no changes were made.",
+            ),
+            plan.securityWarnings,
+            result,
+          ),
+    );
+    return;
+  }
+  if (!verbose) {
+    console.log(
+      dryRun
+        ? "GitHub MCP installation preview"
+        : "GitHub MCP installation unavailable",
+    );
+    console.log(
+      `\nServer: ${safeTerminalText(plan.package?.identifier ?? plan.repository.name)}`,
+    );
+    console.log(
+      `Client: ${adapter ? clientDisplayName(adapter.id) : "not selected"}`,
+    );
+    console.log(
+      `Source: ${plan.package?.publishedWheel ? "PyPI (separate from GitHub)" : "GitHub"}`,
+    );
+    console.log(
+      `Version: ${safeTerminalText(plan.package?.publishedWheel?.version ?? plan.commitSha.slice(0, 12))}`,
+    );
+    if (plan.package) {
+      console.log("\nInstallation:");
+      if (plan.package.type === "python")
+        console.log("- Create an isolated Python environment.");
+      console.log(`- Install ${safeTerminalText(plan.package.identifier)}.`);
+      console.log(
+        adapter
+          ? `- Configure ${clientDisplayName(adapter.id)}.`
+          : "- Configure the selected client.",
+      );
+      if (
+        plan.componentPlans.some(
+          (component) =>
+            component.type === "desktop-addon" ||
+            component.type === "ide-extension",
+        )
+      )
+        console.log(
+          "\nOptional integration:\n- The addon or extension requires separate setup.",
+        );
+      const warnings: string[] = [];
+      if (plan.securityWarnings.some((warning) => /lockfile/i.test(warning)))
+        warnings.push(
+          plan.package.publishedWheel
+            ? "PyPI dependencies are not locked to the GitHub repository."
+            : "GitHub dependency lockfiles are not enforced.",
+        );
+      if (
+        plan.securityWarnings.some((warning) =>
+          warning.includes("unreadable package-data files"),
+        )
+      )
+        warnings.push(
+          "Some declared package data was not inspected; see --verbose.",
+        );
+      if (allowLifecycleScripts)
+        warnings.push("npm lifecycle scripts are enabled.");
+      if (plan.upstreamOperation) {
+        warnings.push(
+          "The upstream operation requires separate approval and cannot be automatically reversed.",
+        );
+        console.log(
+          `\nUpstream operation: ${safeTerminalText(plan.upstreamOperation.command, 500)} ${plan.upstreamOperation.args.map((arg) => safeTerminalText(arg, 500)).join(" ")}`,
+        );
+      }
+      if (warnings.length)
+        console.log(
+          `\nWarnings:\n${warnings.map((item) => `- ${item}`).join("\n")}`,
+        );
+    } else {
+      const selectedChoice = plan.sourceChoices?.find(
+        (choice) => choice.source === "github",
+      );
+      console.log(
+        `\nStatus: ${selectedChoice?.status === "blocked" ? "Blocked" : "Unsupported"}.`,
+      );
+      for (const blocker of plan.blockers ?? [])
+        console.log(`- ${safeTerminalText(blocker, blocker.length)}`);
+      for (const choice of plan.sourceChoices ?? [])
+        if (choice.source !== selectedChoice?.source && choice.available)
+          console.log(
+            `Alternative: ${choice.source === "pypi" ? "PyPI" : "GitHub"} is available; select --github-source ${choice.source}.`,
+          );
+    }
+    console.log(
+      dryRun
+        ? "\nDry-run completed. No changes made."
+        : "\nNo changes made. Use --verbose or --json for details.",
+    );
+    return;
+  }
+  console.log(
+    `GitHub installation ${dryRun ? "dry-run" : "manual-assisted plan"} (no changes made)`,
+  );
+  console.log(
+    `Repository: ${safeTerminalText(plan.repository.owner)}/${safeTerminalText(plan.repository.name)}; commit: ${plan.commitSha.slice(0, 12)}`,
+  );
+  console.log(`Profile: ${plan.profile}`);
+  console.log(`Client: ${adapter ? adapter.id : "not selected"}`);
+  if (plan.upstreamOperation) {
+    console.log(
+      `Selected upstream operation: ${safeTerminalText(plan.upstreamOperation.command, 500)} ${plan.upstreamOperation.args.map((arg) => safeTerminalText(arg, 500)).join(" ")}`,
+    );
+    console.log(
+      "Upstream execution requires --approve-upstream-execution; external changes are not automatically reversible.",
+    );
+  }
+  const methods = plan.installationMethods ?? [];
+  for (const method of methods)
+    console.log(
+      `Documented ${method.purpose} method (${method.id}; ${method.execution.status}): ${safeTerminalText(method.command, method.command.length)} [${safeTerminalText(method.source.path)}:${method.source.line}].`,
+    );
+  printGitHubLimitations(plan, report);
+  console.log(`Full commit: ${plan.commitSha}`);
+  if (adapter)
+    console.log(`Configuration: ${safeTerminalText(adapter.configPath())}`);
+  if (entry)
+    console.log(
+      `Proposed configuration: ${safeTerminalText(entry.name)} => ${safeTerminalText(entry.command, 500)} ${entry.args.map((arg) => safeTerminalText(arg, 500)).join(" ")}`,
+    );
+  for (const command of commands)
+    console.log(
+      `Command: ${safeTerminalText(command.command, 500)} ${command.args.map((arg) => safeTerminalText(arg, 500)).join(" ")}`,
+    );
+  for (const component of plan.components)
+    console.log(
+      `Component: ${safeTerminalText(component.value)} (${component.confidence}; ${safeTerminalText(component.source)})`,
+    );
+  for (const component of plan.componentPlans)
+    console.log(
+      `Component plan: ${safeTerminalText(component.name)} [${component.id}] (${component.type}; ${component.method}; ${safeTerminalText(component.eligibility)})`,
+    );
+  for (const relationship of plan.relationships)
+    console.log(
+      `Relationship: ${relationship.from} -> ${relationship.to} (${relationship.type}; ${relationship.confidence})`,
+    );
+  for (const runtime of plan.runtimes)
+    console.log(`Runtime: ${safeTerminalText(runtime.value)}`);
+  for (const prerequisite of plan.prerequisites)
+    console.log(`Prerequisite: ${safeTerminalText(prerequisite.value)}`);
+  for (const variable of plan.environmentVariables)
+    console.log(
+      `Environment variable (requiredness unknown): ${safeTerminalText(variable.value)}`,
+    );
+  for (const action of plan.manualActions)
+    console.log(`Manual action: ${safeTerminalText(action)}`);
+  for (const warning of plan.securityWarnings)
+    console.log(`Security warning: ${safeTerminalText(warning)}`);
+  for (const approval of result.approvals)
+    console.log(`Approval: ${safeTerminalText(approval)}`);
+  for (const verification of plan.verification)
+    console.log(`Verification: ${safeTerminalText(verification)}`);
+  for (const rollback of plan.rollback)
+    console.log(`Rollback: ${safeTerminalText(rollback)}`);
+  printDetailedGitHubData(result);
+  console.log("No changes were made and no repository code was executed.");
+}
+
+function printGitHubLimitations(
+  plan: GitHubInstallPlan,
+  report: GitHubInspectionReport,
+): void {
+  const blockers =
+    plan.blockers ??
+    plan.manualActions.filter((action) => !report.manualSteps.includes(action));
+  for (const blocker of blockers)
+    console.log(`Blocker: ${safeTerminalText(blocker, blocker.length)}`);
+  if (!plan.package && !report.inspection.treeComplete)
+    console.log(
+      `Secondary limitation: ${report.inspection.omittedFiles} relevant files omitted; ${report.inspection.unreadableFiles.length} unreadable${report.inspection.treeListingComplete ? "" : "; listing unavailable or truncated"}.`,
+    );
+  const selectedComponents = plan.componentPlans.filter(
+    (component) =>
+      component.type === "mcp-server" &&
+      (!plan.selectedComponentId || component.id === plan.selectedComponentId),
+  );
+  const dependencyFiles = [
+    ...new Set(
+      selectedComponents.flatMap((component) =>
+        component.dependencyStatus === "not_enforced"
+          ? component.dependencyFiles
+          : [],
+      ),
+    ),
+  ];
+  if (!plan.package && dependencyFiles.length)
+    console.log(
+      `Dependency files not enforced by the managed installation path: ${dependencyFiles.map((path) => safeTerminalText(path)).join(", ")}.`,
+    );
+  if (plan.relationships.some((item) => item.type === "alternative-deployment"))
+    console.log(
+      "Possible container alternative: manual and not selected; review its applicability.",
+    );
+}
+
+function printDetailedGitHubData(value: unknown): void {
+  console.log(
+    "Complete installation plan and inspection report (inspection commands are illustrative):",
+  );
+  console.log(
+    "Warning source locations are not recorded; review the inspected files and available evidence below.",
+  );
+  for (const line of JSON.stringify(value, null, 2).split("\n"))
+    console.log(safeTerminalText(line, line.length));
 }
 
 function isManagedNpmCancelledError(
@@ -1539,9 +2595,9 @@ async function resolve(
   if (/^https:\/\//i.test(input)) {
     const url = parsePublicHttpsEndpoint(input);
     return {
+      candidateId: url.toString(),
       name: url.hostname,
       title: url.hostname,
-      registryIdentifier: url.toString(),
       operational: {
         deploymentModels: ["Remote endpoint"],
         transports: ["streamable-http"],
@@ -1554,6 +2610,13 @@ async function resolve(
       },
       sourceRegistry: "User supplied",
       sourceRecordUrl: "Explicit user-supplied endpoint",
+      sourceReferences: [
+        {
+          providerId: "user-supplied",
+          sourceIdentifier: url.toString(),
+          sourceRecordUrl: "Explicit user-supplied endpoint",
+        },
+      ],
     };
   }
   if (/^(npm|pypi|oci):/.test(input)) {
@@ -1577,8 +2640,8 @@ async function resolve(
     if (!identifier || /[\s;&|<>]/.test(identifier))
       throw new Error("Package reference is invalid.");
     return {
+      candidateId: input,
       name: identifier,
-      registryIdentifier: input,
       operational: {
         deploymentModels: ["Local package"],
         transports: ["stdio"],
@@ -1597,6 +2660,21 @@ async function resolve(
       },
       sourceRegistry: "User supplied",
       sourceRecordUrl: "Explicit user-supplied package reference",
+      sourceReferences: [
+        {
+          providerId: "user-supplied",
+          sourceIdentifier: input,
+          sourceRecordUrl: "Explicit user-supplied package reference",
+          packageIdentifiers: [
+            {
+              ...(registryType ? { registryType } : {}),
+              identifier,
+              ...(version ? { version } : {}),
+            },
+          ],
+          ...(version ? { version } : {}),
+        },
+      ],
     };
   }
   if (input.includes("/") && !input.includes("\\")) {
@@ -1662,7 +2740,7 @@ export async function selectInstallableCandidate(
   const choicesToShow = installable.slice(0, 8);
   const choices = choicesToShow.map(
     (item) =>
-      `${item.candidate.registryIdentifier} — ${item.candidate.title ?? item.candidate.name}`,
+      `${getCandidateId(item.candidate)} — ${item.candidate.title ?? item.candidate.name}`,
   );
   const presentation = createDuplicateSelectionPresentation(
     choicesToShow,
@@ -1720,13 +2798,13 @@ function createDuplicateSelectionPresentation(
 
   const candidateIndexes = new Map(
     candidates.map((item, index) => [
-      item.candidate.registryIdentifier,
+      getCandidateId(item.candidate),
       index + 1,
     ]),
   );
   const duplicateIdentifiers = new Set(
     groups.flatMap((group) =>
-      group.map((item) => item.candidate.registryIdentifier),
+      group.map((item) => getCandidateId(item.candidate)),
     ),
   );
   const groupSources = groups.map((group) =>
@@ -1753,14 +2831,14 @@ function createDuplicateSelectionPresentation(
   }
 
   const labels = candidates.map((item, index) =>
-    duplicateIdentifiers.has(item.candidate.registryIdentifier)
-      ? safeTerminalText(item.candidate.registryIdentifier, 130)
+    duplicateIdentifiers.has(getCandidateId(item.candidate))
+      ? safeTerminalText(getCandidateId(item.candidate), 130)
       : choices[index]!,
   );
   const details = candidates.map((item) => {
     if (
       !item.duplicate ||
-      !duplicateIdentifiers.has(item.candidate.registryIdentifier)
+      !duplicateIdentifiers.has(getCandidateId(item.candidate))
     )
       return undefined;
     const registryVersion = item.candidate.version;
@@ -1808,12 +2886,8 @@ function findGroupSharedSources(
     ) {
       const left = group[leftIndex]!;
       const right = group[rightIndex]!;
-      const leftChoice = candidateIndexes.get(
-        left.candidate.registryIdentifier,
-      );
-      const rightChoice = candidateIndexes.get(
-        right.candidate.registryIdentifier,
-      );
+      const leftChoice = candidateIndexes.get(getCandidateId(left.candidate));
+      const rightChoice = candidateIndexes.get(getCandidateId(right.candidate));
       if (leftChoice === undefined || rightChoice === undefined) continue;
       for (const rawSource of findSharedPackageSources(
         left.candidate,
@@ -1859,7 +2933,7 @@ function formatMultipleDuplicateGroupsFooter(
   groups.forEach((group, groupIndex) => {
     const sourceEntries = groupSources[groupIndex] ?? [];
     const groupNumbers = group
-      .map((item) => candidateIndexes.get(item.candidate.registryIdentifier))
+      .map((item) => candidateIndexes.get(getCandidateId(item.candidate)))
       .filter((index): index is number => index !== undefined)
       .sort((a, b) => a - b);
     const groupLabel = `Group ${groupIndex + 1}`;
@@ -1924,7 +2998,7 @@ export function formatDuplicateWarnings(
   allEvaluations: CandidateEvaluation[] = candidates,
 ): string[] {
   const byIdentifier = new Map(
-    allEvaluations.map((item) => [item.candidate.registryIdentifier, item]),
+    allEvaluations.map((item) => [getCandidateId(item.candidate), item]),
   );
   const seenPairs = new Set<string>();
   const pairWarnings: string[] = [];
@@ -1932,11 +3006,8 @@ export function formatDuplicateWarnings(
   for (const item of candidates) {
     if (!item.duplicate) continue;
     for (const relatedIdentifier of item.duplicate.relatedIdentifiers) {
-      if (relatedIdentifier === item.candidate.registryIdentifier) continue;
-      const pair = [
-        item.candidate.registryIdentifier,
-        relatedIdentifier,
-      ].sort();
+      if (relatedIdentifier === getCandidateId(item.candidate)) continue;
+      const pair = [getCandidateId(item.candidate), relatedIdentifier].sort();
       const pairKey = pair.join("\0");
       if (seenPairs.has(pairKey)) continue;
       seenPairs.add(pairKey);
@@ -1982,19 +3053,19 @@ function buildCandidateSelectionError(
       .slice(0, 8)
       .find((candidate) => candidate.duplicate?.relatedIdentifiers.length);
     const relatedIdentifier = item?.duplicate?.relatedIdentifiers.find(
-      (identifier) => identifier !== item.candidate.registryIdentifier,
+      (identifier) => identifier !== getCandidateId(item.candidate),
     );
     if (item && relatedIdentifier) {
       const related = allEvaluations.find(
         (candidate) =>
-          candidate.candidate.registryIdentifier === relatedIdentifier,
+          getCandidateId(candidate.candidate) === relatedIdentifier,
       );
       const sources = related
         ? findSharedPackageSources(item.candidate, related.candidate)
         : [];
       return [
         prefix,
-        `Possible duplicate entries ${safeTerminalText(item.candidate.registryIdentifier, 90)} and ${safeTerminalText(relatedIdentifier, 90)} may represent the same integration`,
+        `Possible duplicate entries ${safeTerminalText(getCandidateId(item.candidate), 90)} and ${safeTerminalText(relatedIdentifier, 90)} may represent the same integration`,
         sources.length ? `They share ${sources.join(", ")}.` : "",
         item.duplicate?.versionNote
           ? safeTerminalText(item.duplicate.versionNote, 100)
@@ -2010,7 +3081,7 @@ function buildCandidateSelectionError(
     .slice(0, 8)
     .map(
       (item) =>
-        `${safeTerminalText(item.candidate.registryIdentifier, 100)} (${availablePackageSources(item)})`,
+        `${safeTerminalText(getCandidateId(item.candidate), 100)} (${availablePackageSources(item)})`,
     );
   return `${prefix} Candidates and sources: ${candidatesWithSources.join("; ")}.`;
 }
@@ -2220,6 +3291,8 @@ export function installJsonData(
     replacedNames: string[];
     kinds: Record<string, "secret" | "directory_path" | "configuration">;
   },
+  githubReport?: GitHubInspectionReport,
+  githubPlan?: GitHubInstallPlan,
 ): Record<string, unknown> {
   return {
     installation: {
@@ -2234,6 +3307,7 @@ export function installJsonData(
         ? { installedVersion: record.installedVersion }
         : {}),
       lifecycleScriptsEnabled: record.lifecycleScriptsEnabled === true,
+      ...(record.github ? { github: record.github } : {}),
       ...(record.remoteEndpoint
         ? {
             remoteEndpoint: record.remoteEndpoint,
@@ -2249,13 +3323,80 @@ export function installJsonData(
     ...(credentialProvision ? { credentials: credentialProvision } : {}),
     states: record.states,
     ...(discovery ? { discovery } : {}),
+    ...(githubReport ? { inspectionReport: githubReport } : {}),
+    ...(githubPlan ? { githubPlan } : {}),
     ...(record.lastError
       ? { partial: { lastError: safeTerminalText(record.lastError, 220) } }
       : {}),
   };
 }
 
-export function reportStates(record: InstallationRecord): string {
+function hasExternalIntegration(record: InstallationRecord): boolean {
+  return (
+    record.github?.componentPlans?.some(
+      (component) =>
+        component.type === "desktop-addon" ||
+        component.type === "ide-extension" ||
+        component.type === "external-application",
+    ) ?? false
+  );
+}
+
+function clientDisplayName(client: string): string {
+  const names: Record<string, string> = {
+    "copilot-vscode": "Copilot VS Code",
+    "copilot-cli": "Copilot CLI",
+    claude: "Claude Desktop",
+    "claude-code": "Claude Code",
+    codex: "Codex",
+    cursor: "Cursor",
+  };
+  return names[client] ?? safeTerminalText(client);
+}
+
+export function reportStates(
+  record: InstallationRecord,
+  verbose = false,
+  githubPlan?: GitHubInstallPlan,
+): string {
+  if (!verbose) {
+    const initialized =
+      record.states.connection_verified.status === "completed";
+    const configured = record.states.configured.status === "completed";
+    const succeeded =
+      initialized &&
+      configured &&
+      !record.lastError &&
+      (record.strategy === "remote" ||
+        record.states.startup_verified.status === "completed") &&
+      (record.strategy !== "managed" ||
+        record.states.installed.status === "completed");
+    const reason =
+      record.lastError ??
+      Object.values(record.states).find(
+        (step) =>
+          step.status === "failed" ||
+          step.status === "setup_required" ||
+          step.status === "authentication_required",
+      )?.detail ??
+      "Server initialization or client configuration was not verified.";
+    const addon = record.github?.componentPlans?.some(
+      (component) =>
+        component.type === "desktop-addon" ||
+        component.type === "ide-extension",
+    );
+    return succeeded
+      ? [
+          "MCP installed successfully.",
+          `Client: ${clientDisplayName(record.client)}`,
+          `Server: ${safeTerminalText(record.packageIdentifier ?? record.displayName)}`,
+          "Status: Installed and initialized",
+          ...(addon
+            ? ["Note: The addon or extension requires separate setup."]
+            : []),
+        ].join("\n")
+      : `Installation failed.\nReason: ${safeTerminalText(reason)}`;
+  }
   const rows = Object.entries(record.states).map(
     ([name, step]) =>
       `- [${step.status.toUpperCase()}] ${name}: ${safeTerminalText(step.detail, name === "configured" && step.status === "failed" ? 260 : 220)}`,
@@ -2265,16 +3406,45 @@ export function reportStates(record: InstallationRecord): string {
     record.states.installed.status === "completed"
       ? "; PERSISTENT INSTALLATION IS RETAINED"
       : "";
+  const installationSucceeded =
+    record.states.installed.status === "completed" ||
+    (record.strategy !== "managed" &&
+      record.states.configured.status === "completed");
   const result =
     record.states.configured.status === "failed"
       ? `INSTALLATION ${record.states.installed.status === "completed" ? "COMPLETED" : record.states.installed.status.toUpperCase()}; CLIENT CONFIGURATION FAILED; MCP PROTOCOL VERIFICATION ${record.states.connection_verified.status === "completed" ? "COMPLETED" : record.states.connection_verified.status.toUpperCase()}; AUTHENTICATION ${record.states.authenticated.status === "not_verified" ? "NOT VERIFIED" : record.states.authenticated.status.toUpperCase()}${retainedInstallation}`
       : record.states.setup_required.status === "setup_required"
-        ? "INSTALLATION SUCCEEDED; REQUIRED SETUP IS PENDING"
+        ? installationSucceeded
+          ? record.github &&
+            record.states.connection_verified.status === "failed"
+            ? "INSTALLATION SUCCEEDED; MCP INITIALIZATION FAILED; REQUIRED SETUP IS PENDING"
+            : "INSTALLATION SUCCEEDED; REQUIRED SETUP IS PENDING"
+          : "INSTALLATION INCOMPLETE; REQUIRED SETUP IS PENDING"
         : record.states.configured.status === "completed" &&
+            installationSucceeded &&
             record.states.connection_verified.status === "completed"
           ? "INSTALLATION AND CONFIGURATION SUCCEEDED; MCP CONNECTION VERIFIED; AUTHENTICATION NOT VERIFIED"
-          : record.states.configured.status === "completed"
+          : record.states.configured.status === "completed" &&
+              installationSucceeded
             ? "INSTALLATION SUCCEEDED; CLIENT CONFIGURATION VERIFIED; MCP CONNECTION NOT VERIFIED"
-            : "INSTALLATION INCOMPLETE";
-  return `Installation status\n${rows.join("\n")}\n\nResult: ${result}`;
+            : record.states.configured.status === "completed"
+              ? "INSTALLATION INCOMPLETE; CLIENT CONFIGURATION VERIFIED"
+              : "INSTALLATION INCOMPLETE";
+  const componentRows = (record.github?.componentPlans ?? []).map(
+    (component) =>
+      `- ${safeTerminalText(component.name)} [${component.status}]: ${Object.entries(
+        component.verification,
+      )
+        .map(([check, status]) => `${check}=${status}`)
+        .join(", ")}`,
+  );
+  return `Installation status\n${rows.join("\n")}${
+    componentRows.length
+      ? `\n\nComponent verification\n${componentRows.join("\n")}`
+      : ""
+  }${
+    githubPlan?.securityWarnings.length
+      ? `\n\nWarnings\n${githubPlan.securityWarnings.map((warning) => `- ${safeTerminalText(warning)}`).join("\n")}`
+      : ""
+  }\n\nResult: ${result}`;
 }

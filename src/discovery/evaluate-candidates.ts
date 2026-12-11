@@ -7,9 +7,10 @@ import type {
   TrustClassification,
   SecurityRisk,
 } from "../models/candidate-evaluation.js";
-import type {
-  ServerCandidate,
-  ServiceIdentity,
+import {
+  getCandidateId,
+  type ServerCandidate,
+  type ServiceIdentity,
 } from "../models/server-candidate.js";
 
 const actions: Array<[string, RegExp]> = [
@@ -302,8 +303,8 @@ export function evaluateCandidates(
     .sort(
       (left, right) =>
         compareSuitability(left, right) ||
-        left.candidate.registryIdentifier.localeCompare(
-          right.candidate.registryIdentifier,
+        getCandidateId(left.candidate).localeCompare(
+          getCandidateId(right.candidate),
         ),
     );
   const withDuplicates = annotateDuplicates(evaluations);
@@ -312,8 +313,8 @@ export function evaluateCandidates(
     .sort(
       (left, right) =>
         compareSuitability(left, right) ||
-        left.candidate.registryIdentifier.localeCompare(
-          right.candidate.registryIdentifier,
+        getCandidateId(left.candidate).localeCompare(
+          getCandidateId(right.candidate),
         ),
     )[0];
 
@@ -334,7 +335,7 @@ export function evaluateCandidates(
     service: identity,
     candidateCount: uniqueCandidates.length,
     ...(recommended && recommendationStatus !== "similar_candidates"
-      ? { topCandidateId: recommended.candidate.registryIdentifier }
+      ? { topCandidateId: getCandidateId(recommended.candidate) }
       : {}),
     recommendationStatus,
     recommendationReasons: getRecommendationReasons(
@@ -441,7 +442,7 @@ function selectAlternatives(
   tied: CandidateEvaluation[],
 ): string[] {
   if (status === "similar_candidates")
-    return tied.slice(0, 2).map((item) => item.candidate.registryIdentifier);
+    return tied.slice(0, 2).map((item) => getCandidateId(item.candidate));
   const candidates = evaluations.filter(
     (item) => item !== recommended && item.relevance === "Direct integration",
   );
@@ -499,18 +500,19 @@ function selectAlternatives(
       continue;
     selected.push(candidate);
   }
-  return selected.map((item) => item.candidate.registryIdentifier);
+  return selected.map((item) => getCandidateId(item.candidate));
 }
 
 function uniqueByIdentifier(candidates: ServerCandidate[]): ServerCandidate[] {
   const records = new Map<string, ServerCandidate>();
   for (const candidate of candidates) {
-    const previous = records.get(candidate.registryIdentifier);
+    const candidateId = getCandidateId(candidate);
+    const previous = records.get(candidateId);
     if (
       !previous ||
       metadataCompleteness(candidate) > metadataCompleteness(previous)
     ) {
-      records.set(candidate.registryIdentifier, candidate);
+      records.set(candidateId, candidate);
     }
   }
   return [...records.values()];
@@ -714,7 +716,7 @@ function annotateDuplicates(
   for (const component of components.values()) {
     if (component.length < 2) continue;
     const identifiers = component
-      .map((index) => evaluations[index]!.candidate.registryIdentifier)
+      .map((index) => getCandidateId(evaluations[index]!.candidate))
       .sort();
     const componentEdges = edges.filter(
       (edge) => component.includes(edge.left) && component.includes(edge.right),
@@ -741,7 +743,7 @@ function annotateDuplicates(
           : "Possible duplicate",
         relatedIdentifiers: identifiers.filter(
           (identifier) =>
-            identifier !== evaluations[index]!.candidate.registryIdentifier,
+            identifier !== getCandidateId(evaluations[index]!.candidate),
         ),
         reasons,
         ...(versionNotes.length ? { versionNote: versionNotes.join(" ") } : {}),

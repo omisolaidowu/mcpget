@@ -3,7 +3,7 @@ import type { InstallPlan, ServerConfiguration } from "./types.js";
 import { dirname, join } from "node:path";
 import { parsePublicHttpsEndpoint } from "../security/remote-endpoint.js";
 
-function safeName(value: string): string {
+export function installationConfigurationName(value: string): string {
   return (
     value
       .toLowerCase()
@@ -20,7 +20,9 @@ export function createInstallPlan(
   ephemeral = false,
   allowLifecycleScripts = false,
 ): InstallPlan {
-  const name = safeName(forcedName ?? candidate.title ?? candidate.name);
+  const name = installationConfigurationName(
+    forcedName ?? candidate.title ?? candidate.name,
+  );
   const remotes = candidate.operational.remoteEndpoints.filter((endpoint) => {
     try {
       parsePublicHttpsEndpoint(endpoint);
@@ -101,7 +103,7 @@ export function createInstallPlan(
     throw new Error(
       "The Registry contains an unsupported package version identifier.",
     );
-  if (registryType !== "npm" && !ephemeral)
+  if (registryType !== "npm" && registryType !== "pypi" && !ephemeral)
     throw new Error(
       `Persistent managed installation is currently supported for npm packages only. Retry with --ephemeral to explicitly use the existing ${registryType} execution strategy.`,
     );
@@ -136,10 +138,12 @@ export function createInstallPlan(
       ];
     }
   } else if (registryType === "pypi") {
-    command = "uvx";
-    args = pkg.version
-      ? ["--from", `${pkg.identifier}==${pkg.version}`, pkg.identifier!]
-      : [pkg.identifier!];
+    command = ephemeral ? "uvx" : "uv";
+    args = ephemeral
+      ? pkg.version
+        ? ["--from", `${pkg.identifier}==${pkg.version}`, pkg.identifier!]
+        : [pkg.identifier!]
+      : [];
   } else if (registryType === "oci") {
     command = "docker";
     args = ["run", "--rm", "-i", pkg.identifier!];
@@ -158,6 +162,9 @@ export function createInstallPlan(
     packageIdentifier: pkg.identifier!,
     ...(pkg.version ? { packageVersion: pkg.version } : {}),
     packageType: registryType,
-    strategy: registryType === "npm" && !ephemeral ? "managed" : "ephemeral",
+    strategy:
+      (registryType === "npm" || registryType === "pypi") && !ephemeral
+        ? "managed"
+        : "ephemeral",
   };
 }

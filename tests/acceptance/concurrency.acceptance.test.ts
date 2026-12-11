@@ -61,7 +61,14 @@ function runCli(
   args: string[],
   env: NodeJS.ProcessEnv,
 ): Promise<ProcessResult> {
-  return runProcess(process.execPath, ["--import", preload, cli, ...args], env);
+  const denyChildren = pathToFileURL(
+    join(root, "tests", "fixtures", "deny-child-processes.mjs"),
+  ).href;
+  return runProcess(
+    process.execPath,
+    ["--import", preload, "--import", denyChildren, cli, ...args],
+    env,
+  );
 }
 
 function runWorker(

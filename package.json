@@ -1,7 +1,7 @@
 {
   "name": "@idowupaul/mcpget",
-  "version": "0.2.0",
-  "description": "MCP server installer CLI for Claude, Codex, and Cursor.",
+  "version": "0.3.0",
+  "description": "Find, install, configure, and verify MCP servers across AI clients.",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -30,7 +30,11 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "CHANGELOG.md",
+    "LICENSE",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "docs/development/SECURITY_MODEL.md"
   ],
   "scripts": {
     "dev": "tsx src/cli/index.ts",

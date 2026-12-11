@@ -1,6 +1,7 @@
 import type { CandidateEvaluation } from "../models/candidate-evaluation.js";
 import { assessCandidateSecurity } from "../discovery/evaluate-candidates.js";
 import { redactEndpointCredentials } from "../security/remote-endpoint.js";
+import { getCandidateId } from "../models/server-candidate.js";
 
 const MAX_DESCRIPTION_LENGTH = 260;
 
@@ -299,9 +300,14 @@ export function printCandidateDetails(
   evidence: CandidateEvaluation["evidence"],
 ): void {
   const security = assessCandidateSecurity(candidate);
-  console.log(
-    `  Registry identifier: ${safeTerminalText(candidate.registryIdentifier)}`,
-  );
+  if (candidate.registryIdentifier)
+    console.log(
+      `  Registry identifier: ${safeTerminalText(candidate.registryIdentifier)}`,
+    );
+  else
+    console.log(
+      `  Candidate identifier: ${safeTerminalText(getCandidateId(candidate))}`,
+    );
   if (candidate.registryNamespace) {
     console.log(
       `  Registry namespace (not a verified publisher): ${safeTerminalText(candidate.registryNamespace)}`,
@@ -405,7 +411,7 @@ export function printCandidateDetails(
     console.log(`  Trust evidence: ${safeTerminalText(item.description, 220)}`);
   }
   console.log(
-    `  Registry record: ${safeTerminalText(redactEndpointCredentials(candidate.sourceRecordUrl))}`,
+    `  ${candidate.registryIdentifier ? "Registry" : "Source"} record: ${safeTerminalText(redactEndpointCredentials(candidate.sourceRecordUrl))}`,
   );
 }
 
@@ -477,7 +483,14 @@ export function toSearchJson(
     ),
   ];
   return {
-    registryIdentifier: safeTerminalText(candidate.registryIdentifier, 180),
+    ...(candidate.registryIdentifier
+      ? {
+          registryIdentifier: safeTerminalText(
+            candidate.registryIdentifier,
+            180,
+          ),
+        }
+      : { candidateId: safeTerminalText(getCandidateId(candidate), 180) }),
     name: safeTerminalText(candidate.title ?? candidate.name, 120),
     ...(candidate.description
       ? { description: safeTerminalText(candidate.description, 160) }
