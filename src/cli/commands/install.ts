@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline/promises";
+import { realpath } from "node:fs/promises";
 import type { Command } from "commander";
 import type { Writable } from "node:stream";
 import path from "node:path";
@@ -1243,7 +1244,8 @@ export function registerInstallCommand(
             if (
               !record.github?.selectedComponentId ||
               !wheel ||
-              installed.command !== upstream.command ||
+              (installed.command !== upstream.command &&
+                installed.command !== (await realpath(upstream.command))) ||
               installed.directory !== upstream.cwd ||
               installed.args.length
             )

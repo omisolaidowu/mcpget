@@ -985,12 +985,22 @@ async function resolveGitHubInstalledPackage(
     process.platform === "win32" ? "Scripts" : "bin",
     `${plan.entryPoint}${process.platform === "win32" ? ".exe" : ""}`,
   );
+  const realVenv = await realpath(venv);
   const realExecutable = await realpath(executable);
-  if (!realExecutable.startsWith(`${await realpath(venv)}${sep}`))
+  if (!realExecutable.startsWith(`${realVenv}${sep}`))
     throw new Error(
       "The Python executable resolves outside its managed environment.",
     );
-  if (!samePath(realExecutable, executable))
+  if (
+    !samePath(
+      realExecutable,
+      join(
+        realVenv,
+        process.platform === "win32" ? "Scripts" : "bin",
+        `${plan.entryPoint}${process.platform === "win32" ? ".exe" : ""}`,
+      ),
+    )
+  )
     throw new Error(
       "The Python executable differs from the planned configuration path.",
     );
@@ -1467,7 +1477,10 @@ async function resolveInstalledPackage(
     throw new Error(
       "The npm package executable resolves outside its installation directory.",
     );
-  if (expectedEntryTarget && !samePath(resolvedBin, bin))
+  if (
+    expectedEntryTarget &&
+    !samePath(resolvedBin, resolve(resolvedPackageDir, binValue))
+  )
     throw new Error(
       "The npm executable differs from the planned configuration path.",
     );

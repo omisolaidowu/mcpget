@@ -1,6 +1,7 @@
 import {
   mkdtemp,
   mkdir,
+  realpath,
   readFile,
   readdir,
   rm,
@@ -22,6 +23,7 @@ import {
   gitHubInstallInvocations,
   installManagedGitHub,
   managedGitHubInstallPath,
+  managedGitHubLaunch,
   readManagedPackageMetadata,
   releaseManagedAssociation,
   updateManagedMetadata,
@@ -546,6 +548,151 @@ describe("component recovery reporting", () => {
 });
 
 describe("managed GitHub packages", () => {
+  it.each(["npm", "python"] as const)(
+    "accepts a %s executable when an ancestor of the managed root is a directory link",
+    async (type) => {
+      const root = await mkdtemp(join(tmpdir(), "mcpget-linked-root-"));
+      try {
+        const actual = join(root, "actual");
+        const linked = join(root, "linked");
+        await mkdir(actual);
+        await symlink(
+          actual,
+          linked,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        const plan = planGitHubInstallation(inspection(type)).package!;
+        const installRoot = join(
+          process.platform === "win32"
+            ? linked.toUpperCase().replace(/\\/g, "/")
+            : linked,
+          "installations",
+        );
+        const installer = async (directory: string) => {
+          if (type === "npm") {
+            const packageDir = join(
+              directory,
+              "node_modules",
+              "@acme",
+              "server",
+            );
+            await mkdir(join(packageDir, "dist"), { recursive: true });
+            await writeFile(
+              join(packageDir, "package.json"),
+              JSON.stringify({
+                name: "@acme/server",
+                version: "1.0.0",
+                bin: { server: "dist/cli.js" },
+              }),
+            );
+            await writeFile(join(packageDir, "dist", "cli.js"), "fixture");
+          } else {
+            const venv = join(directory, "venv");
+            const scripts = join(
+              venv,
+              process.platform === "win32" ? "Scripts" : "bin",
+            );
+            const site =
+              process.platform === "win32"
+                ? join(venv, "Lib", "site-packages")
+                : join(venv, "lib", "python3.12", "site-packages");
+            const dist = join(site, "server-1.0.0.dist-info");
+            await mkdir(scripts, { recursive: true });
+            await mkdir(dist, { recursive: true });
+            await writeFile(
+              join(
+                scripts,
+                process.platform === "win32" ? "server.exe" : "server",
+              ),
+              "fixture",
+            );
+            await writeFile(
+              join(dist, "METADATA"),
+              "Name: server\nVersion: 1.0.0\n",
+            );
+            await writeFile(
+              join(dist, "entry_points.txt"),
+              "[console_scripts]\nserver = server:main\n",
+            );
+          }
+        };
+        const options = {
+          installRoot,
+          runInstaller: installer,
+          allowRepositoryBuild: type === "python",
+        };
+        const first = await installManagedGitHub(plan, 1000, options);
+        const second = await installManagedGitHub(plan, 1000, options);
+        expect(first.installedVersion).toBe("1.0.0");
+        expect(second.reused).toBe(true);
+        if (type === "python")
+          expect(first.command).toBe(
+            await realpath(managedGitHubLaunch(plan, first.directory).command),
+          );
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["npm", "python"] as const)(
+    "rejects a %s executable redirected within its managed package",
+    async (type) => {
+      const root = await mkdtemp(join(tmpdir(), "mcpget-linked-executable-"));
+      try {
+        const plan = planGitHubInstallation(inspection(type)).package!;
+        await expect(
+          installManagedGitHub(plan, 1000, {
+            installRoot: root,
+            allowRepositoryBuild: type === "python",
+            runInstaller: async (directory) => {
+              const parent =
+                type === "npm"
+                  ? join(directory, "node_modules", "@acme", "server")
+                  : join(directory, "venv");
+              const actual = join(parent, "redirected");
+              const linked = join(
+                parent,
+                type === "npm"
+                  ? "dist"
+                  : process.platform === "win32"
+                    ? "Scripts"
+                    : "bin",
+              );
+              await mkdir(actual, { recursive: true });
+              await symlink(
+                actual,
+                linked,
+                process.platform === "win32" ? "junction" : "dir",
+              );
+              if (type === "npm") {
+                await writeFile(
+                  join(parent, "package.json"),
+                  JSON.stringify({
+                    name: "@acme/server",
+                    version: "1.0.0",
+                    bin: { server: "dist/cli.js" },
+                  }),
+                );
+                await writeFile(join(actual, "cli.js"), "fixture");
+              } else {
+                await writeFile(
+                  join(
+                    actual,
+                    process.platform === "win32" ? "server.exe" : "server",
+                  ),
+                  "fixture",
+                );
+              }
+            },
+          }),
+        ).rejects.toThrow("differs from the planned configuration path");
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   it.skipIf(!hasGitUvAndPython)(
     "runs the Python Git-source commands against an isolated offline repository",
     async () => {

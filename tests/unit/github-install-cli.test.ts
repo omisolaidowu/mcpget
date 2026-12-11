@@ -1,4 +1,12 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Command } from "commander";
@@ -475,6 +483,117 @@ describe("GitHub installation CLI", () => {
       await rm(f.root, { recursive: true, force: true });
     }
   });
+
+  it.each([true, false])(
+    "compares an upstream command through a linked managed root (same executable: %s)",
+    async (sameExecutable) => {
+      const f = await fixture();
+      try {
+        const actual = path.join(f.root, "actual-data");
+        const linked = path.join(f.root, "linked-data");
+        await mkdir(actual);
+        await symlink(
+          actual,
+          linked,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        process.env.MCPGET_DATA_DIR = linked;
+        const { inspected, wheel } = publishedFixture();
+        inspected.installationMethods = discoverGitHubInstallationMethods(
+          [
+            {
+              path: "README.md",
+              content: "`uvx server setup --server-only --no-client-config`",
+            },
+          ],
+          sha,
+        );
+        const packagePlan = planGitHubInstallation(
+          inspected,
+          undefined,
+          wheel,
+        ).package!;
+        const directory = managedGitHubInstallPath(packagePlan);
+        const planned = managedGitHubLaunch(packagePlan, directory).command;
+        await mkdir(path.dirname(planned), { recursive: true });
+        await writeFile(planned, "fixture");
+        mocks.install.mockResolvedValue({
+          directory,
+          packageIdentifier: packagePlan.identifier,
+          installedVersion: wheel.version,
+          command: sameExecutable
+            ? await realpath(planned)
+            : path.join(f.root, "different-executable"),
+          args: [],
+          reused: false,
+          lifecycleScriptsEnabled: false,
+        });
+        mocks.upstreamExecution.mockResolvedValue({
+          exitCode: 0,
+          stdout: "",
+          stderr: "",
+          stdoutBytes: 0,
+          stderrBytes: 0,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        });
+        mocks.verify.mockResolvedValue({
+          status: "connection_verified",
+          detail: "connected",
+          startupVerified: true,
+        });
+        const output = vi
+          .spyOn(console, "log")
+          .mockImplementation(() => undefined);
+        const program = new Command();
+        registerInstallCommand(
+          program,
+          undefined,
+          undefined,
+          async () => inspected,
+          async () => wheel,
+        );
+        await program.parseAsync([
+          "node",
+          "mcpget",
+          "install",
+          "github:acme/server",
+          "codex",
+          "--github-source",
+          "pypi",
+          "--upstream-method",
+          inspected.installationMethods[0]!.id,
+          "--approve-upstream-execution",
+          "--json",
+        ]);
+        const payload = JSON.parse(output.mock.calls[0]![0] as string);
+        if (sameExecutable) {
+          expect(payload).toMatchObject({
+            ok: true,
+            data: { states: { configured: { status: "completed" } } },
+          });
+          expect(mocks.upstreamExecution).toHaveBeenCalledWith(
+            expect.objectContaining({ command: planned }),
+          );
+        } else {
+          expect(payload).toMatchObject({
+            ok: false,
+            error: {
+              message: expect.stringContaining(
+                "does not match the approved upstream operation",
+              ),
+            },
+          });
+          expect(mocks.upstreamExecution).not.toHaveBeenCalled();
+        }
+        expect(await readFile(f.config, "utf8")).toContain(
+          "[mcp_servers.existing]",
+        );
+      } finally {
+        await rm(f.root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("retains the backup and stops if upstream changes the selected client unexpectedly", async () => {
     const f = await fixture();

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix managed npm and Python executable verification when an ancestor of the installation directory is a symbolic link or Windows junction.
+
 ## 0.3.0
 
 ### Added

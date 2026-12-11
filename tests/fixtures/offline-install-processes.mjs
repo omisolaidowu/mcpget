@@ -1,16 +1,38 @@
 import childProcess from "node:child_process";
+import { lstatSync, realpathSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { isAbsolute, relative, resolve } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from "node:path";
 import process from "node:process";
 import { fileURLToPath, URL } from "node:url";
 
 const spawn = childProcess.spawn;
-const root = resolve(process.env.MCPGET_OFFLINE_ROOT);
+const root = realpathSync(resolve(process.env.MCPGET_OFFLINE_ROOT));
 const wheel = resolve(process.env.MCPGET_OFFLINE_WHEEL);
 const npmFixture = fileURLToPath(new URL("./offline-npm.mjs", import.meta.url));
 
 function insideRoot(path) {
-  const result = relative(root, resolve(path));
+  const absolute = resolve(path);
+  let actual;
+  try {
+    actual = realpathSync(absolute);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    try {
+      lstatSync(absolute);
+      return false;
+    } catch (missing) {
+      if (missing.code !== "ENOENT") throw missing;
+    }
+    actual = join(realpathSync(dirname(absolute)), basename(absolute));
+  }
+  const result = relative(root, actual);
   return result !== "" && !result.startsWith("..") && !isAbsolute(result);
 }
 

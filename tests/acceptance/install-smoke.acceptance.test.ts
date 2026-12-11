@@ -1,5 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,8 +21,8 @@ const hasPythonAndUv =
   spawnSync("uv", ["--version"]).status === 0 &&
   spawnSync("python", ["--version"]).status === 0;
 
-async function environment() {
-  const home = await mkdtemp(join(tmpdir(), "mcpget-offline-cli-"));
+async function environment(temporaryRoot = tmpdir()) {
+  const home = await mkdtemp(join(temporaryRoot, "mcpget-offline-cli-"));
   const codex = join(home, ".codex");
   await mkdir(codex);
   const config = join(codex, "config.toml");
@@ -69,6 +76,69 @@ async function expectInitialized(
 }
 
 describe("offline built CLI installation smoke tests", () => {
+  it("installs an npm fixture when the temporary home has a linked ancestor", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mcpget-offline-linked-"));
+    try {
+      const actual = join(root, "actual");
+      const linked = join(root, "linked");
+      await mkdir(actual);
+      await symlink(
+        actual,
+        linked,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      const context = await environment(linked);
+      await expectInitialized(
+        install("npm:fixture-npm@1.0.0", context.env),
+        context.config,
+        "fixture-npm",
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a fixture executable that resolves outside its temporary home", async () => {
+    const context = await environment();
+    const outside = await mkdtemp(join(tmpdir(), "mcpget-offline-outside-"));
+    try {
+      const target = join(outside, "server.js");
+      await writeFile(target, "process.exit(0)");
+      const linked = join(context.home, "outside-link");
+      await symlink(
+        outside,
+        linked,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      const script = `
+        import { spawn } from "node:child_process";
+        try {
+          spawn(process.execPath, [process.argv[1]]);
+          process.exitCode = 1;
+        } catch (error) {
+          if (!String(error).includes("Offline fixture rejected")) throw error;
+        }
+      `;
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          preload,
+          "--input-type=module",
+          "-e",
+          script,
+          join(linked, "server.js"),
+        ],
+        { cwd: root, env: context.env, encoding: "utf8", timeout: 30_000 },
+      );
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+    } finally {
+      await rm(context.home, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
   it("installs an npm fixture and initializes it without invoking npm", async () => {
     const context = await environment();
     try {
