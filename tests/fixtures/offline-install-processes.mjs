@@ -13,15 +13,16 @@ import process from "node:process";
 import { fileURLToPath, URL } from "node:url";
 
 const spawn = childProcess.spawn;
-const root = realpathSync(resolve(process.env.MCPGET_OFFLINE_ROOT));
+const root = realpathSync.native(resolve(process.env.MCPGET_OFFLINE_ROOT));
 const wheel = resolve(process.env.MCPGET_OFFLINE_WHEEL);
 const npmFixture = fileURLToPath(new URL("./offline-npm.mjs", import.meta.url));
+let npmStarted = false;
 
 function insideRoot(path) {
   const absolute = resolve(path);
   let actual;
   try {
-    actual = realpathSync(absolute);
+    actual = realpathSync.native(absolute);
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
     try {
@@ -30,7 +31,7 @@ function insideRoot(path) {
     } catch (missing) {
       if (missing.code !== "ENOENT") throw missing;
     }
-    actual = join(realpathSync(dirname(absolute)), basename(absolute));
+    actual = join(realpathSync.native(dirname(absolute)), basename(absolute));
   }
   const result = relative(root, actual);
   return result !== "" && !result.startsWith("..") && !isAbsolute(result);
@@ -44,12 +45,14 @@ childProcess.spawn = (command, args, options) => {
     (command === process.execPath && args[0]?.endsWith("npm-cli.js"));
   if (npm) {
     if (
+      npmStarted ||
       prefix < 0 ||
       !insideRoot(args[prefix + 1]) ||
       separator < 0 ||
       args.slice(separator + 1).join(" ") !== "fixture-npm@1.0.0"
     )
       throw new Error("Offline fixture rejected the npm invocation.");
+    npmStarted = true;
     return spawn(process.execPath, [npmFixture, args[prefix + 1]], options);
   }
   if (command === "uv") {

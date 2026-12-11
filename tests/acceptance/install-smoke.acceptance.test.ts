@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { parse as parseToml } from "smol-toml";
 import { describe, expect, it } from "vitest";
 
 const root = process.cwd();
@@ -44,6 +45,28 @@ async function environment(temporaryRoot = tmpdir()) {
   return { home, config, wheel, env };
 }
 
+function shortWindowsPath(directory: string): string {
+  if (process.platform !== "win32") return directory;
+  const script = `
+    Add-Type -TypeDefinition 'using System; using System.Text; using System.Runtime.InteropServices; public static class TestShortPath { [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern uint GetShortPathName(string input, StringBuilder output, uint length); }'
+    $buffer = New-Object System.Text.StringBuilder 32768
+    if ([TestShortPath]::GetShortPathName($env:MCPGET_TEST_SHORT_PATH, $buffer, $buffer.Capacity) -eq 0) { throw 'Cannot get short path.' }
+    [Console]::Write($buffer.ToString())
+  `;
+  const result = spawnSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    {
+      env: { ...process.env, MCPGET_TEST_SHORT_PATH: directory },
+      encoding: "utf8",
+      timeout: 30_000,
+    },
+  );
+  expect(result.error).toBeUndefined();
+  expect(result.status, result.stderr).toBe(0);
+  return result.stdout.trim();
+}
+
 function install(reference: string, env: NodeJS.ProcessEnv) {
   return spawnSync(
     process.execPath,
@@ -73,9 +96,35 @@ async function expectInitialized(
   const contents = await readFile(config, "utf8");
   expect(contents).toContain("[mcp_servers.existing]");
   expect(contents).toContain(`[mcp_servers.${name}]`);
+  if (name === "fixture-npm")
+    expect(parseToml(contents)).toMatchObject({
+      mcp_servers: {
+        "fixture-npm": {
+          command: process.execPath,
+          args: [expect.stringMatching(/[/\\]fixture-npm[/\\]server\.js$/)],
+        },
+      },
+    });
 }
 
 describe("offline built CLI installation smoke tests", () => {
+  it("initializes the npm executable from a short path with spaces", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mcpget long fixture path "));
+    try {
+      const context = await environment(shortWindowsPath(root));
+      await expectInitialized(
+        install("npm:fixture-npm@1.0.0", context.env),
+        context.config,
+        "fixture-npm",
+      );
+      expect(await readFile(context.config, "utf8")).toContain(
+        "mcpget long fixture path ",
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("installs an npm fixture when the temporary home has a linked ancestor", async () => {
     const root = await mkdtemp(join(tmpdir(), "mcpget-offline-linked-"));
     try {
@@ -136,6 +185,37 @@ describe("offline built CLI installation smoke tests", () => {
     } finally {
       await rm(context.home, { recursive: true, force: true });
       await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a second npm invocation after the fixture installation", async () => {
+    const context = await environment();
+    try {
+      const prefix = join(context.home, "package");
+      await mkdir(prefix);
+      const script = `
+        import { spawn } from "node:child_process";
+        import { once } from "node:events";
+        const args = ["npm-cli.js", "install", "--prefix", process.argv[1], "--", "fixture-npm@1.0.0"];
+        const [code] = await once(spawn(process.execPath, args), "exit");
+        if (code !== 0) throw new Error("Fixture installation failed.");
+        try {
+          const child = spawn(process.execPath, args);
+          await once(child, "exit");
+          process.exitCode = 1;
+        } catch (error) {
+          if (!String(error).includes("Offline fixture rejected")) throw error;
+        }
+      `;
+      const result = spawnSync(
+        process.execPath,
+        ["--import", preload, "--input-type=module", "-e", script, prefix],
+        { cwd: root, env: context.env, encoding: "utf8", timeout: 30_000 },
+      );
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+    } finally {
+      await rm(context.home, { recursive: true, force: true });
     }
   });
 

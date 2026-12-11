@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 - Fix managed npm and Python executable verification when an ancestor of the installation directory is a symbolic link or Windows junction.
+- Fix offline installation acceptance tests on Windows short paths while retaining subprocess isolation and real startup verification.
 
 ## 0.3.0
 

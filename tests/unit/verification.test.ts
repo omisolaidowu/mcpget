@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -22,6 +22,40 @@ describe("stdio MCP verification", () => {
       serverName: "test-server",
       startupVerified: true,
     });
+  });
+
+  it("initializes through an executable shim and arguments containing spaces", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "mcpget shim test "));
+    try {
+      const scriptPath = path.join(directory, "server with spaces.cjs");
+      const shim = path.join(
+        directory,
+        process.platform === "win32" ? "server shim.cmd" : "server shim.sh",
+      );
+      await writeFile(
+        scriptPath,
+        `if(process.argv[2] !== 'argument with spaces') process.exit(2);
+let b='';process.stdin.on('data',c=>{b+=c;let i;while((i=b.indexOf('\\n'))>=0){const q=JSON.parse(b.slice(0,i));b=b.slice(i+1);if(q.method==='server/discover')process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,error:{code:-32601,message:'not supported'}})+'\\n');else if(q.method==='initialize')process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result:{protocolVersion:'2025-11-25',capabilities:{},serverInfo:{name:'shim-server',version:'1'}}})+'\\n');}});`,
+      );
+      await writeFile(
+        shim,
+        process.platform === "win32"
+          ? '@"%MCPGET_SHIM_NODE%" "%MCPGET_SHIM_SCRIPT%" %*\r\n'
+          : '#!/bin/sh\nexec "$MCPGET_SHIM_NODE" "$MCPGET_SHIM_SCRIPT" "$@"\n',
+        { mode: 0o700 },
+      );
+      const result = await verifyStdioMcp(shim, ["argument with spaces"], {
+        timeoutMs: 5000,
+        env: { MCPGET_SHIM_NODE: node, MCPGET_SHIM_SCRIPT: scriptPath },
+      });
+      expect(result).toMatchObject({
+        status: "connection_verified",
+        serverName: "shim-server",
+        startupVerified: true,
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("reaps the verification child after successful initialization", async () => {
