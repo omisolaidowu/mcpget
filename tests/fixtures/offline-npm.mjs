@@ -21,7 +21,9 @@ process.stdin.on("data", chunk => {
   while ((end = buffer.indexOf("\\n")) >= 0) {
     const request = JSON.parse(buffer.slice(0, end));
     buffer = buffer.slice(end + 1);
-    if (request.method === "initialize")
+    if (request.method === "server/discover")
+      process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:request.id,error:{code:-32601,message:"Method not found"}}) + "\\n");
+    else if (request.method === "initialize")
       process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:request.id,result:{protocolVersion:"2025-11-25",capabilities:{},serverInfo:{name:"fixture",version:"1.0.0"}}}) + "\\n");
   }
 });`,

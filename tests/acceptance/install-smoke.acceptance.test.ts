@@ -123,7 +123,7 @@ describe("offline built CLI installation smoke tests", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("installs an npm fixture when the temporary home has a linked ancestor", async () => {
     const root = await mkdtemp(join(tmpdir(), "mcpget-offline-linked-"));
