@@ -1,4 +1,5 @@
-import { basename, dirname } from "node:path";
+import { lstat, readdir } from "node:fs/promises";
+import { basename, dirname, relative, resolve, sep } from "node:path";
 import { getClientAdaptersForContext } from "./adapters.js";
 import { CodexAdapter } from "./codex-adapter.js";
 import { JsonClientAdapter } from "./json-client-adapter.js";
@@ -8,6 +9,7 @@ import {
   detachManagedAssociation,
   hasManagedPackageReference,
   inspectManagedPackages,
+  managedInstallRoot,
   readManagedPackageMetadata,
   updateManagedMetadata,
 } from "./managed-npm.js";
@@ -69,6 +71,11 @@ export interface RecoveryDependencies {
   allowMetadataLessBackupReconciliation?: boolean;
   skipPackageCleanup?: boolean;
   includeUnmatchedOperations?: boolean;
+  onInspectionSnapshot?: (snapshot: {
+    records: InstallationRecord[] | undefined;
+    managedPackages: ManagedPackageInspection[];
+    recordFindings: Map<RecoveryFinding, InstallationRecord>;
+  }) => void;
 }
 
 export async function inspectRecoveryState(
@@ -77,8 +84,12 @@ export async function inspectRecoveryState(
   const store = dependencies.stateStore ?? new InstallationStateStore();
   const journal = dependencies.journal ?? new OperationJournal();
   let adapters = dependencies.adapters;
-  const configurations = new Map<string, Record<string, ServerConfiguration>>();
+  const configurations: Array<{
+    adapter: ClientAdapter;
+    servers: Record<string, ServerConfiguration>;
+  }> = [];
   const findings: RecoveryFinding[] = [];
+  const recordFindings = new Map<RecoveryFinding, InstallationRecord>();
   let operations: PendingOperation[] | undefined;
   try {
     operations = await journal.list();
@@ -120,9 +131,11 @@ export async function inspectRecoveryState(
     });
   }
   let records: InstallationRecord[];
+  let recordsAvailable = true;
   try {
     records = await store.all();
   } catch {
+    recordsAvailable = false;
     records = [];
     findings.push({
       kind: "invalid_installation_state",
@@ -180,13 +193,15 @@ export async function inspectRecoveryState(
       });
       continue;
     }
-    configurations.set(adapter.configPath(), servers);
+    configurations.push({ adapter, servers });
     for (const name of Object.keys(servers)) {
       if (
         !records.some(
           (record) =>
             record.client === adapter.id &&
-            record.configPath === adapter.configPath() &&
+            sameManagedPath(record.configPath, adapter.configPath()) &&
+            (record.configScope === undefined ||
+              record.configScope === adapter.configScope()) &&
             record.configName === name,
         )
       ) {
@@ -203,7 +218,20 @@ export async function inspectRecoveryState(
   }
 
   for (const record of records) {
-    const servers = configurations.get(record.configPath);
+    const matchingConfigurations = configurations.filter(
+      (configuration) =>
+        configuration.adapter.id === record.client &&
+        sameManagedPath(
+          configuration.adapter.configPath(),
+          record.configPath,
+        ) &&
+        (record.configScope === undefined ||
+          configuration.adapter.configScope() === record.configScope),
+    );
+    const servers =
+      matchingConfigurations.length === 1
+        ? matchingConfigurations[0]?.servers
+        : undefined;
     const steps = Object.values(record.states);
     const status = steps.some((step) => step.status === "failed")
       ? "failed"
@@ -218,7 +246,7 @@ export async function inspectRecoveryState(
             record.states.configured.status === "completed"
           ? "configured"
           : "incomplete";
-    findings.push({
+    const stateFinding: RecoveryFinding = {
       kind: "installation_state",
       status,
       detail:
@@ -235,16 +263,20 @@ export async function inspectRecoveryState(
               : "Installation or configuration is incomplete.",
       client: record.client,
       server: record.configName,
-    });
+    };
+    findings.push(stateFinding);
+    recordFindings.set(stateFinding, record);
     if (servers && !(record.configName in servers)) {
-      findings.push({
+      const staleFinding: RecoveryFinding = {
         kind: "stale_installation_record",
         status: "incomplete",
         detail:
-          "MCPGet has an installation record but the client entry is absent.",
+          "The recorded client entry could not be established; the association may be stale or unverified.",
         client: record.client,
         server: record.configName,
-      });
+      };
+      findings.push(staleFinding);
+      recordFindings.set(staleFinding, record);
     }
   }
 
@@ -274,6 +306,19 @@ export async function inspectRecoveryState(
     });
   }
   for (const managed of packages) {
+    const possibleQuarantine = isPossibleQuarantineDirectory(
+      managed.directory,
+      dependencies.installRoot ?? managedInstallRoot(),
+    );
+    if (possibleQuarantine) {
+      findings.push({
+        kind: "possible_quarantine",
+        status: "ambiguous",
+        detail:
+          "The directory matches MCPGet's managed quarantine naming pattern. Its original installation metadata may be unavailable; contents were left unchanged.",
+        path: managed.directory,
+      });
+    }
     if (managed.status === "metadata_invalid") {
       findings.push({
         kind: "invalid_managed_metadata",
@@ -293,6 +338,7 @@ export async function inspectRecoveryState(
       });
       continue;
     }
+    if (possibleQuarantine) continue;
     let hasReference: boolean;
     try {
       hasReference = await hasManagedPackageReference(
@@ -314,7 +360,7 @@ export async function inspectRecoveryState(
         kind: "orphaned_managed_package",
         status: "orphaned",
         detail:
-          "A valid MCPGet package has no recorded associations or supported-client references.",
+          "A valid MCPGet package has no recorded associations or references in the inspected client configurations.",
         path: managed.directory,
       });
     }
@@ -322,13 +368,12 @@ export async function inspectRecoveryState(
       managed.servers?.length &&
       !managed.servers.some((association) =>
         association.clients.some((client) => {
-          const servers = adapters
-            .filter((adapter) => adapter.id === client)
-            .map((adapter) => configurations.get(adapter.configPath()))
-            .find((value) => value !== undefined);
-          return (
-            servers !== undefined &&
-            association.configurationEntries.some((name) => name in servers)
+          return configurations.some(
+            (configuration) =>
+              configuration.adapter.id === client &&
+              association.configurationEntries.some(
+                (name) => name in configuration.servers,
+              ),
           );
         }),
       )
@@ -337,13 +382,33 @@ export async function inspectRecoveryState(
         kind: "stale_managed_association",
         status: "incomplete",
         detail:
-          "Managed package metadata lists server associations absent from supported-client configurations.",
+          "Managed package associations could not be verified against the inspected client configurations.",
         path: managed.directory,
       });
     }
   }
 
+  dependencies.onInspectionSnapshot?.({
+    records: recordsAvailable ? records : undefined,
+    managedPackages: packages,
+    recordFindings,
+  });
   return findings;
+}
+
+function isPossibleQuarantineDirectory(
+  directory: string,
+  installRoot = managedInstallRoot(),
+): boolean {
+  const resolved = resolve(directory);
+  const rel = relative(resolve(installRoot), resolved);
+  const first = rel.split(sep)[0] ?? "";
+  return (
+    rel !== "" &&
+    !rel.startsWith(`..${sep}`) &&
+    rel !== ".." &&
+    /^[a-f0-9]{24}\.quarantine-[a-z0-9_-]+$/i.test(first)
+  );
 }
 
 async function adaptersForRecovery(
@@ -505,6 +570,21 @@ export async function recoverPendingOperations(
     }
   }
   for (const operation of operationsToRecover) {
+    if (
+      operation.installationPath &&
+      isPossibleQuarantineDirectory(
+        operation.installationPath,
+        dependencies.installRoot ?? managedInstallRoot(),
+      )
+    ) {
+      actions.push({
+        operationId: operation.id,
+        status: "blocked",
+        detail:
+          "The operation targets a possible quarantine; its contents and journal were retained for inspection.",
+      });
+      continue;
+    }
     const adapter = adapters.find(
       (item) =>
         item.id === operation.client &&
@@ -537,28 +617,118 @@ export async function recoverPendingOperations(
       const current = await adapter.read();
       const entryExists = operation.configName in current;
       const records = await store.all();
-      const record = records.find(
+      const matchingRecord = records.find(
         (item) =>
           item.client === operation.client &&
           item.configPath === operation.configPath &&
           item.serverIdentifier === operation.serverIdentifier &&
           item.configName === operation.configName,
       );
+      const record =
+        matchingRecord &&
+        (!operation.installationPath ||
+          (matchingRecord.installationPath &&
+            sameManagedPath(
+              matchingRecord.installationPath,
+              operation.installationPath,
+            )))
+          ? matchingRecord
+          : undefined;
 
-      const uncertainUpstream = record?.github?.upstreamExecutions?.find(
-        (execution) =>
-          (!execution.operationId || execution.operationId === operation.id) &&
-          (execution.status === "running" ||
-            execution.status === "interrupted"),
-      );
-      if (operation.kind === "install" && uncertainUpstream) {
+      if (operation.kind === "remove" && matchingRecord && !record) {
+        actions.push({
+          operationId: operation.id,
+          status: "blocked",
+          detail:
+            "The removal journal and current installation record refer to different managed sources; their files and state were retained.",
+        });
+        return;
+      }
+
+      const uncertainUpstream =
+        matchingRecord?.github?.upstreamExecutions?.find(
+          (execution) =>
+            (!execution.operationId ||
+              execution.operationId === operation.id) &&
+            (execution.status === "running" ||
+              execution.status === "interrupted"),
+        );
+      if (operation.kind === "install" && uncertainUpstream && matchingRecord) {
         uncertainUpstream.status = "interrupted";
-        await store.put(record!);
+        await store.put(matchingRecord);
         actions.push({
           operationId: operation.id,
           status: "blocked",
           detail:
             "An upstream operation was interrupted and its external effects or process termination cannot be confirmed. Review its recorded command and backup; the journal and files were retained.",
+        });
+        return;
+      }
+
+      if (
+        operation.kind === "install" &&
+        entryExists &&
+        matchingRecord &&
+        !record &&
+        operation.installationPath &&
+        matchingRecord.installationPath
+      ) {
+        const oldPath = operation.installationPath;
+        const currentPath = matchingRecord.installationPath;
+        if (
+          !sameManagedPath(
+            dirname(resolve(oldPath)),
+            dependencies.installRoot ?? managedInstallRoot(),
+          )
+        ) {
+          actions.push({
+            operationId: operation.id,
+            status: "blocked",
+            detail:
+              "The interrupted installation path is outside the managed root.",
+          });
+          return;
+        }
+        await withFileLock(oldPath, async () => {
+          let oldPathExists = true;
+          try {
+            await lstat(oldPath);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            oldPathExists = false;
+          }
+          const currentEntry = current[operation.configName]!;
+          const currentMetadata = oldPathExists
+            ? undefined
+            : await readManagedPackageMetadata(currentPath);
+          if (
+            !oldPathExists &&
+            currentMetadata?.servers.some(
+              (association) =>
+                association.serverIdentifier ===
+                  matchingRecord.serverIdentifier &&
+                association.clients.includes(matchingRecord.client) &&
+                association.configurationEntries.includes(
+                  matchingRecord.configName,
+                ),
+            ) &&
+            entryReferencesPackage(currentEntry, currentPath)
+          ) {
+            await journal.complete(operation.id);
+            actions.push({
+              operationId: operation.id,
+              status: "already_consistent",
+              detail:
+                "The interrupted installation path is absent; the existing configuration and its separately sourced managed installation were preserved.",
+            });
+          } else {
+            actions.push({
+              operationId: operation.id,
+              status: "blocked",
+              detail:
+                "The interrupted installation and current configuration refer to different managed sources; their files and state were retained.",
+            });
+          }
         });
         return;
       }
@@ -584,22 +754,118 @@ export async function recoverPendingOperations(
           return;
         }
 
-        if (record)
-          await store.delete(record.id, record.client, operation.configPath);
-        if (operation.installationPath) {
-          await detachManagedAssociation(
-            operation.installationPath,
-            operation.serverIdentifier,
-            operation.client,
-            operation.configName,
-            dependencies.installRoot,
-          );
-          await cleanupOrphanedManagedPackage(
-            operation.installationPath,
-            dependencies.installRoot,
-            adapters,
-          );
+        const affectedClientIds = operation.affectedClients ?? [
+          operation.client,
+        ];
+        const affectedRecords = records.filter(
+          (item) =>
+            affectedClientIds.includes(item.client) &&
+            sameManagedPath(item.configPath, operation.configPath) &&
+            item.configName === operation.configName,
+        );
+        if (
+          affectedRecords.some(
+            (item) =>
+              item.serverIdentifier !== operation.serverIdentifier ||
+              (item.installationPath === undefined) !==
+                (operation.installationPath === undefined) ||
+              (item.installationPath !== undefined &&
+                operation.installationPath !== undefined &&
+                !sameManagedPath(
+                  item.installationPath,
+                  operation.installationPath,
+                )),
+          )
+        ) {
+          actions.push({
+            operationId: operation.id,
+            status: "blocked",
+            detail:
+              "Conflicting installation records share the removal target; their files and state were retained.",
+          });
+          return;
         }
+        if (operation.affectedClients) {
+          for (const client of affectedClientIds) {
+            const affectedAdapter = adapters.find(
+              (item) =>
+                item.id === client &&
+                sameManagedPath(item.configPath(), operation.configPath),
+            );
+            if (
+              !affectedAdapter ||
+              operation.configName in (await affectedAdapter.read())
+            ) {
+              actions.push({
+                operationId: operation.id,
+                status: "blocked",
+                detail:
+                  "Removal from every shared client could not be verified; the journal and installation state were retained.",
+              });
+              return;
+            }
+          }
+        }
+
+        if (operation.installationPath) {
+          try {
+            await detachManagedAssociation(
+              operation.installationPath,
+              operation.serverIdentifier,
+              affectedClientIds,
+              operation.configName,
+              dependencies.installRoot,
+              adapters,
+            );
+            await cleanupOrphanedManagedPackage(
+              operation.installationPath,
+              dependencies.installRoot,
+              adapters,
+            );
+            let remains = true;
+            try {
+              await lstat(operation.installationPath);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+                throw error;
+              remains = false;
+            }
+            if (remains) {
+              const metadata = await readManagedPackageMetadata(
+                operation.installationPath,
+              );
+              if (!metadata)
+                throw new Error(
+                  "Managed files remain without valid ownership metadata; inspect them before retrying cleanup.",
+                );
+              if (
+                !metadata.servers.length &&
+                !(await hasManagedPackageReference(
+                  operation.installationPath,
+                  adapters,
+                ))
+              )
+                throw new Error(
+                  "Managed files remain and their cleanup could not be completed.",
+                );
+            }
+          } catch (error) {
+            const detail =
+              error instanceof Error ? error.message : "Unknown cleanup error.";
+            actions.push({
+              operationId: operation.id,
+              status: "blocked",
+              detail: `The client entry is absent, but managed package cleanup remains pending: ${detail}`,
+            });
+            return;
+          }
+        }
+        for (const affectedRecord of affectedRecords)
+          await store.delete(
+            affectedRecord.id,
+            affectedRecord.client,
+            affectedRecord.configPath,
+          );
         await journal.complete(operation.id);
         actions.push({
           operationId: operation.id,
@@ -611,47 +877,89 @@ export async function recoverPendingOperations(
       }
 
       if (!entryExists) {
-        if (record) {
-          record.states.configured = {
-            status: "failed",
+        const installationPath = operation.installationPath;
+        const root = dependencies.installRoot ?? managedInstallRoot();
+        if (
+          installationPath &&
+          !sameManagedPath(dirname(resolve(installationPath)), root)
+        ) {
+          actions.push({
+            operationId: operation.id,
+            status: "blocked",
             detail:
-              "Recovery found no corresponding client configuration entry.",
-            at: new Date().toISOString(),
-          };
-          record.states.connection_verified = {
-            status: "not_verified",
-            detail: "Connection was not verified during recovery.",
-            at: new Date().toISOString(),
-          };
-          invalidateComponentChecks(record, true);
-          record.lastError =
-            "Interrupted installation has no corresponding client configuration entry.";
-          await store.put(record);
+              "The interrupted installation path is outside the managed root.",
+          });
+          return;
         }
-        if (operation.installationPath) {
-          await detachManagedAssociation(
-            operation.installationPath,
-            operation.serverIdentifier,
-            operation.client,
-            operation.configName,
-            dependencies.installRoot,
-          );
-        }
-        await journal.complete(operation.id);
-        actions.push({
-          operationId: operation.id,
-          status: "reconciled",
-          detail:
-            "The client entry is absent; incomplete state and package association data were reconciled. Any package cleanup is separately reported after ownership and reference checks." +
-            (record?.github?.upstreamExecutions?.some(
-              (execution) =>
-                (!execution.operationId ||
-                  execution.operationId === operation.id) &&
-                execution.status === "failed",
-            )
-              ? " Upstream changes were not reversed; review the recorded operation and backup."
-              : ""),
-        });
+        const reconcile = async () => {
+          if (installationPath) {
+            try {
+              if (await hasUnverifiedInstallFiles(installationPath, root)) {
+                actions.push({
+                  operationId: operation.id,
+                  status: "blocked",
+                  detail:
+                    "The interrupted installation directory contains files without valid ownership metadata; it and the journal were left unchanged for inspection.",
+                });
+                return;
+              }
+            } catch (error) {
+              const detail =
+                error instanceof Error
+                  ? error.message
+                  : "Unknown inspection error.";
+              actions.push({
+                operationId: operation.id,
+                status: "blocked",
+                detail: `The interrupted installation directory could not be validated; it and the journal were left unchanged: ${detail}`,
+              });
+              return;
+            }
+          }
+          if (record) {
+            record.states.configured = {
+              status: "failed",
+              detail:
+                "Recovery found no corresponding client configuration entry.",
+              at: new Date().toISOString(),
+            };
+            record.states.connection_verified = {
+              status: "not_verified",
+              detail: "Connection was not verified during recovery.",
+              at: new Date().toISOString(),
+            };
+            invalidateComponentChecks(record, true);
+            record.lastError =
+              "Interrupted installation has no corresponding client configuration entry.";
+            await store.put(record);
+          }
+          if (installationPath) {
+            await detachManagedAssociation(
+              installationPath,
+              operation.serverIdentifier,
+              operation.client,
+              operation.configName,
+              dependencies.installRoot,
+            );
+          }
+          await journal.complete(operation.id);
+          actions.push({
+            operationId: operation.id,
+            status: "reconciled",
+            detail:
+              "The client entry is absent; incomplete state and package association data were reconciled. Any package cleanup is separately reported after ownership and reference checks." +
+              (record?.github?.upstreamExecutions?.some(
+                (execution) =>
+                  (!execution.operationId ||
+                    execution.operationId === operation.id) &&
+                  execution.status === "failed",
+              )
+                ? " Upstream changes were not reversed; review the recorded operation and backup."
+                : ""),
+          });
+        };
+        if (installationPath) await withFileLock(installationPath, reconcile);
+        else await reconcile();
         return;
       }
 
@@ -731,10 +1039,30 @@ export async function recoverPendingOperations(
   if (dependencies.skipPackageCleanup || dependencies.configPath)
     return includeRecoveryScope(actions, operationsToRecover);
 
+  const blockedOperationIds = new Set(
+    actions
+      .filter((action) => action.status === "blocked" && action.operationId)
+      .map((action) => action.operationId),
+  );
+  const blockedPackagePaths = new Set(
+    operations
+      .filter((operation) => blockedOperationIds.has(operation.id))
+      .map((operation) => operation.installationPath)
+      .filter((path): path is string => path !== undefined),
+  );
   for (const managed of await inspectManagedPackages(
     dependencies.installRoot,
   )) {
-    if (managed.status !== "valid" || managed.servers?.length) continue;
+    if (
+      managed.status !== "valid" ||
+      isPossibleQuarantineDirectory(
+        managed.directory,
+        dependencies.installRoot ?? managedInstallRoot(),
+      ) ||
+      managed.servers?.length ||
+      blockedPackagePaths.has(managed.directory)
+    )
+      continue;
     if (
       await cleanupOrphanedManagedPackage(
         managed.directory,
@@ -851,4 +1179,31 @@ function entryReferencesPackage(
       value.startsWith(`${root}/`) ||
       value.startsWith(`${root}\\`),
   );
+}
+
+function sameManagedPath(first: string, second: string): boolean {
+  const left = resolve(first);
+  const right = resolve(second);
+  return process.platform === "win32"
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
+}
+
+async function hasUnverifiedInstallFiles(
+  directory: string,
+  installRoot: string,
+): Promise<boolean> {
+  const target = resolve(directory);
+  if (!sameManagedPath(dirname(target), installRoot))
+    throw new Error("The installation path is outside the managed root.");
+  try {
+    const stat = await lstat(target);
+    if (!stat.isDirectory() || stat.isSymbolicLink())
+      throw new Error("The installation path is not a real directory.");
+    if (await readManagedPackageMetadata(target)) return false;
+    return (await readdir(target)).length > 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
 }

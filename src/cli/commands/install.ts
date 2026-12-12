@@ -767,20 +767,9 @@ export function registerInstallCommand(
               discoveryMetadata = metadata;
             },
             !json,
+            options.source,
           ));
-        const sourceOptions = [
-          ...(candidate.operational.remoteEndpoints.some((endpoint) =>
-            endpoint.startsWith("https://"),
-          )
-            ? ["remote"]
-            : []),
-          ...candidate.operational.packages
-            .filter((item) => item.identifier && item.registryType)
-            .map(
-              (item) =>
-                `${item.registryType!.toLowerCase()}:${item.identifier}`,
-            ),
-        ];
+        const sourceOptions = getCandidateInstallationSources(candidate);
         let selectedSource: string | undefined;
         if (options.source) {
           if (!sourceOptions.includes(options.source)) {
@@ -930,6 +919,7 @@ export function registerInstallCommand(
           plan.packageIdentifier,
           detectionAdapters,
           stateStore,
+          githubPlan?.package ? record.installationPath : undefined,
         );
         if (
           initialMatches.some(
@@ -975,7 +965,7 @@ export function registerInstallCommand(
         if (targetConflicts.length)
           throw new CliError(
             "INVALID_INPUT",
-            `The target configuration already uses the registration name ${plan.entry.name} for a different server. Select another scope/config or resolve the existing entry first.`,
+            `The target configuration already uses the registration name ${plan.entry.name} for a different server or installation source. Select another scope/config or resolve the existing entry first.`,
           );
         const possibleMatches = initialMatches.filter(
           (match) => match.classification === "possible_duplicate",
@@ -1684,6 +1674,7 @@ export function registerInstallCommand(
             plan.packageIdentifier,
             detectionAdapters,
             stateStore,
+            githubPlan?.package ? installRecord.installationPath : undefined,
           );
           const initialMatchKeys = new Set(
             initialMatches.map(
@@ -2514,6 +2505,7 @@ async function findExistingMatches(
   packageIdentifier: string | undefined,
   adapters: ReturnType<typeof getClientAdapter>[],
   stateStore: InstallationStateStore,
+  proposedManagedPath?: string,
 ): Promise<ExistingServerMatch[]> {
   const registrations: ExistingServerRegistration[] = [];
   for (const adapter of adapters) {
@@ -2557,6 +2549,7 @@ async function findExistingMatches(
     packageIdentifier,
     sharedRegistrations,
     await stateStore.all(),
+    proposedManagedPath,
   );
 }
 
@@ -2586,6 +2579,7 @@ async function resolve(
   candidateSelector: CandidateSelector = selectOne,
   onDiscovery?: (metadata: DiscoveryMetadata) => void,
   showDiscoveryWarning = true,
+  requiredSource?: string,
 ): Promise<ServerCandidate> {
   const registry = source ?? new OfficialRegistryAdapter();
   if (candidateId) {
@@ -2710,28 +2704,59 @@ async function resolve(
         endpoint.startsWith("https://"),
       ),
   );
+  const compatible = requiredSource
+    ? installable.filter((item) =>
+        getCandidateInstallationSources(item.candidate).includes(requiredSource),
+      )
+    : installable;
+  if (requiredSource && compatible.length === 0) {
+    const availableSources = [
+      ...new Set(
+        installable.flatMap((item) =>
+          getCandidateInstallationSources(item.candidate),
+        ),
+      ),
+    ];
+    throw new CliError(
+      "UNSUPPORTED_OPERATION",
+      `No matching candidate supports installation source "${requiredSource}". Available sources: ${availableSources.join(", ") || "none"}.`,
+    );
+  }
   if (installable.length === 0)
     throw new Error(
       result.discovery.status === "partial"
         ? `${PARTIAL_DISCOVERY_WARNING} No retrieved candidate declares a supported installation source. Try a more specific service name.`
         : "No candidate declares a supported installation source.",
     );
-  if (installable.length > 1 || result.discovery.status === "partial") {
+  if (compatible.length > 1 || result.discovery.status === "partial") {
     if (!process.stdin.isTTY || !process.stdout.isTTY) {
       throw new CliError(
         "INVALID_INPUT",
         result.discovery.status === "partial"
-          ? `${PARTIAL_DISCOVERY_WARNING} Additional candidates may exist. Explicitly select a Registry candidate with --candidate <registry-id>.\n${buildCandidateSelectionError(installable, result.evaluations)}`
-          : buildCandidateSelectionError(installable, result.evaluations),
+          ? `${PARTIAL_DISCOVERY_WARNING} Additional candidates may exist. Explicitly select a Registry candidate with --candidate <registry-id>.\n${buildCandidateSelectionError(compatible, result.evaluations)}`
+          : buildCandidateSelectionError(compatible, result.evaluations),
       );
     }
     return selectInstallableCandidate(
-      installable,
+      compatible,
       result.evaluations,
       candidateSelector,
     );
   }
-  return installable[0]!.candidate;
+  return compatible[0]!.candidate;
+}
+
+function getCandidateInstallationSources(candidate: ServerCandidate): string[] {
+  return [
+    ...(candidate.operational.remoteEndpoints.some((endpoint) =>
+      endpoint.startsWith("https://"),
+    )
+      ? ["remote"]
+      : []),
+    ...candidate.operational.packages
+      .filter((item) => item.identifier && item.registryType)
+      .map((item) => `${item.registryType!.toLowerCase()}:${item.identifier}`),
+  ];
 }
 
 export async function selectInstallableCandidate(

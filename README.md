@@ -452,6 +452,11 @@ mcpget list claude-code
 mcpget list codex
 ```
 
+The human-readable list groups entries by client and distinguishes managed
+installations from external configurations. Use `--verbose` for paths and
+installation identities. Protocol initialization and client-runtime verification
+are reported separately.
+
 ### Diagnose installations
 
 ```bash
@@ -459,9 +464,19 @@ mcpget doctor
 mcpget doctor codex
 ```
 
-`doctor` checks configuration and local executable availability. It helps identify configuration problems and incomplete installations.
-
-It does not connect to servers or verify application-level functionality.
+`doctor` checks configuration and local executable availability. It separates
+the requested client's configuration health from global managed-installation
+health, groups related findings by installation path, and recommends a next
+step. Scoped checks label other clients as uninspected; unverified references
+do not by themselves establish that an installation is broken. Doctor is
+read-only and does not connect to servers or verify application-level
+functionality. JSON retains the existing diagnostic format; managed-directory
+existence findings remain human-output only.
+Directories directly under the managed installation root that match MCPGet's
+managed-hash quarantine naming pattern are reported as quarantined directories,
+even when their original installation metadata is unavailable. The name does
+not prove who moved the directory; doctor preserves its contents, and recovery
+leaves it untouched.
 
 ### Remove a server
 
@@ -470,6 +485,20 @@ mcpget remove <server-name> codex
 ```
 
 MCPGet removes the selected server configuration without intentionally affecting unrelated entries.
+
+When a configuration file is shared, MCPGet names the affected clients and asks
+for confirmation. Copilot Global is shared by Copilot VS Code and Copilot CLI.
+For non-interactive removal from a shared file, use `--yes --confirm-shared`;
+this removes the entry for every client using that file. With `--json`, the
+pre-removal disclosure is written to stderr and the JSON result to stdout.
+
+Managed packages are retained when other references are detected or remain
+recorded and cannot safely be ruled out.
+
+MCPGet does not track servers launched by clients. Stop the server and close the
+relevant client before removing a managed package. On Windows, cleanup checks
+managed Python executables for locks, but it cannot detect every running server.
+If cleanup remains pending, stop the server and run `mcpget recover`.
 
 ### Recover interrupted operations
 
@@ -480,6 +509,8 @@ mcpget recover
 Recovery reconciles interrupted operations and diagnoses incomplete transactions.
 
 Ambiguous artifacts and failed rollbacks are preserved rather than overwritten automatically.
+Non-empty managed installation directories without valid ownership metadata
+must be inspected and confirmed unused before being moved aside for a retry.
 
 ## CLI Reference
 

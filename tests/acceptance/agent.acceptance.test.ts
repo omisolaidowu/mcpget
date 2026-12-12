@@ -11,6 +11,12 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  managedInstallPath,
+  readManagedPackageMetadata,
+} from "../../src/installers/managed-npm.js";
+import { InstallationStateStore } from "../../src/installers/state-store.js";
+import { createInstallationRecord } from "../../src/models/installation.js";
 
 const root = join(process.cwd());
 const cli = join(root, "dist", "cli", "index.js");
@@ -45,6 +51,8 @@ async function isolatedEnvironment(mode = "primary") {
     LOCALAPPDATA: join(home, "AppData", "Local"),
     XDG_CONFIG_HOME: join(home, ".config"),
     CODEX_HOME: codexHome,
+    MCPGET_COPILOT_CONFIG_PATH: join(home, ".copilot", "mcp-config.json"),
+    MCPGET_CLAUDE_CODE_CONFIG_PATH: join(home, ".claude.json"),
     MCPGET_CLAUDE_CONFIG_PATH: join(
       home,
       ".config",
@@ -72,9 +80,9 @@ function run(args: string[], env: NodeJS.ProcessEnv, cwd = root) {
   );
 }
 
-function parseJson(result: ReturnType<typeof run>) {
+function parseJson(result: ReturnType<typeof run>, expectedStderr = "") {
   expect(result.error).toBeUndefined();
-  expect(result.stderr).toBe("");
+  expect(result.stderr).toBe(expectedStderr);
   expect(result.stdout.trim()).not.toBe("");
   return JSON.parse(result.stdout);
 }
@@ -105,6 +113,438 @@ function expectEnvelope(
 }
 
 describe("MCPGet built CLI agent workflow", () => {
+  it("reports scoped, cross-client and unverified installation findings without changing state", async () => {
+    const { home, env } = await isolatedEnvironment();
+    const project = join(home, "workspace");
+    const cursorPath = join(home, ".cursor", "mcp.json");
+    const codexPath = join(home, ".codex", "config.toml");
+    const installRoot = join(env.MCPGET_DATA_DIR, "installations");
+    const selectedMissing = join(installRoot, "selected-missing");
+    const otherMissing = join(installRoot, "other-missing");
+    const shared = managedInstallPath(
+      "@fixture/server",
+      undefined,
+      installRoot,
+    );
+    const unknown = join(installRoot, "unknown");
+    await mkdir(project, { recursive: true });
+    await mkdir(join(home, ".cursor"), { recursive: true });
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await mkdir(shared, { recursive: true });
+    await mkdir(unknown, { recursive: true });
+    const cursorConfig = JSON.stringify({ mcpServers: {} });
+    const codexConfig = '[mcp_servers.other]\ncommand = "node"\n';
+    await writeFile(cursorPath, cursorConfig);
+    await writeFile(codexPath, codexConfig);
+    await writeFile(
+      join(shared, "mcpget-installation.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packageIdentifier: "@fixture/server",
+        installedVersion: "1.0.0",
+        installationType: "npm",
+        installationLocation: shared,
+        installedAt: new Date().toISOString(),
+        servers: [
+          {
+            serverIdentifier: "fixture/shared",
+            serverName: "shared-server",
+            clients: ["codex"],
+            configurationEntries: ["shared-server"],
+            verificationStatus: "not_verified",
+          },
+        ],
+      }),
+    );
+    const store = new InstallationStateStore(
+      join(home, ".mcpget", "installations.json"),
+    );
+    for (const [name, client, configPath, installationPath] of [
+      ["selected-server", "cursor", cursorPath, selectedMissing],
+      ["other-server", "codex", codexPath, otherMissing],
+      ["shared-server", "codex", codexPath, shared],
+    ] as const) {
+      await store.put(
+        createInstallationRecord({
+          id: name === "shared-server" ? "fixture/shared" : name,
+          serverIdentifier: name === "shared-server" ? "fixture/shared" : name,
+          displayName: name,
+          client,
+          source: "fixture",
+          strategy: "managed",
+          configName: name,
+          configPath,
+          configScope: "user",
+          installationPath,
+        }),
+      );
+    }
+    const stateBefore = await readFile(store.path, "utf8");
+    const metadataPath = join(shared, "mcpget-installation.json");
+    const metadataBefore = await readFile(metadataPath, "utf8");
+    const report = run(["doctor", "cursor"], env, project);
+    expect(report.error).toBeUndefined();
+    const flattened = report.stdout.replace(/\s+/g, " ");
+    const compact = report.stdout.replace(/\s/g, "");
+    for (const directory of [selectedMissing, otherMissing, shared, unknown])
+      expect(compact).toContain(directory.replace(/\s/g, ""));
+    for (const name of ["selected-server", "other-server", "shared-server"])
+      expect(flattened).toContain(name);
+    expect(flattened).toContain("Cursor, user; requested client");
+    expect(flattened).toContain(
+      "Codex, user; not inspected",
+    );
+    expect(flattened).toContain("installation directory is missing");
+    expect(flattened).toContain("managed client association is unverified");
+    expect(flattened).toContain("ownership metadata is unavailable");
+    const json = run(["doctor", "cursor", "--json"], env, project);
+    const jsonPayload = parseJson(json);
+    expectEnvelope(jsonPayload, "doctor", true);
+    expect(jsonPayload.data.recovery).toContainEqual(
+      expect.objectContaining({
+        kind: "stale_managed_association",
+        status: "incomplete",
+        detail: expect.stringContaining("could not be verified"),
+      }),
+    );
+    expect(JSON.stringify(jsonPayload)).not.toContain("recordFindings");
+    expect(await readFile(cursorPath, "utf8")).toBe(cursorConfig);
+    expect(await readFile(codexPath, "utf8")).toBe(codexConfig);
+    expect(await readFile(store.path, "utf8")).toBe(stateBefore);
+    expect(await readFile(metadataPath, "utf8")).toBe(metadataBefore);
+    await expect(access(unknown)).resolves.toBeUndefined();
+  });
+
+  it("reports invalid and missing managed metadata with recovery guidance", async () => {
+    const { home, env } = await isolatedEnvironment();
+    const project = join(home, "workspace");
+    const cursorPath = join(home, ".cursor", "mcp.json");
+    const invalid = join(env.MCPGET_DATA_DIR, "installations", "invalid");
+    const missing = join(env.MCPGET_DATA_DIR, "installations", "missing");
+    await mkdir(project, { recursive: true });
+    await mkdir(join(home, ".cursor"), { recursive: true });
+    await mkdir(invalid, { recursive: true });
+    await mkdir(missing, { recursive: true });
+    await writeFile(cursorPath, JSON.stringify({ mcpServers: {} }));
+    await writeFile(join(invalid, "mcpget-installation.json"), "{}");
+
+    const doctor = run(["doctor", "cursor"], env, project);
+    expect(doctor.error).toBeUndefined();
+    const text = doctor.stdout.replace(/\s+/g, " ");
+    expect(text).toContain("managed installation metadata is invalid");
+    expect(text).toContain("ownership metadata is unavailable");
+    expect(text).toContain("Action:");
+    const compactDoctor = doctor.stdout.replace(/\s/g, "");
+    expect(compactDoctor).toContain(invalid.replace(/\s/g, ""));
+    expect(compactDoctor).toContain(missing.replace(/\s/g, ""));
+
+  });
+
+  it("removes an independent client's last managed package without shared approval", async () => {
+    const { home, env } = await isolatedEnvironment();
+    const project = join(home, "workspace");
+    const cursorPath = join(home, ".cursor", "mcp.json");
+    const directory = managedInstallPath(
+      "@fixture/server",
+      undefined,
+      join(env.MCPGET_DATA_DIR, "installations"),
+    );
+    const executable = join(directory, "server.js");
+    await mkdir(project, { recursive: true });
+    await mkdir(join(home, ".cursor"), { recursive: true });
+    await mkdir(directory, { recursive: true });
+    await writeFile(executable, "fixture");
+    await writeFile(
+      cursorPath,
+      JSON.stringify({
+        mcpServers: {
+          sample: { command: "node", args: [executable] },
+          unrelated: { command: "node", args: ["keep.js"] },
+        },
+      }),
+    );
+    await writeFile(
+      join(directory, "mcpget-installation.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packageIdentifier: "@fixture/server",
+        installedVersion: "1.0.0",
+        installationType: "npm",
+        installationLocation: directory,
+        installedAt: new Date().toISOString(),
+        servers: [
+          {
+            serverIdentifier: "fixture/server",
+            serverName: "Sample",
+            clients: ["cursor"],
+            configurationEntries: ["sample"],
+            verificationStatus: "verified",
+          },
+        ],
+      }),
+    );
+    const store = new InstallationStateStore(
+      join(home, ".mcpget", "installations.json"),
+    );
+    await store.put(
+      createInstallationRecord({
+        id: "fixture/server",
+        serverIdentifier: "fixture/server",
+        displayName: "Sample",
+        client: "cursor",
+        source: "fixture",
+        strategy: "managed",
+        configName: "sample",
+        configPath: cursorPath,
+        configScope: "user",
+        installationPath: directory,
+        packageIdentifier: "@fixture/server",
+      }),
+    );
+    const removed = run(
+      ["remove", "sample", "cursor", "--yes", "--json"],
+      env,
+      project,
+    );
+    expect(removed.status).toBe(0);
+    expect(parseJson(removed)).toMatchObject({
+      ok: true,
+      data: { removed: true, packageRemoved: true, packageKept: false },
+    });
+    const written = JSON.parse(await readFile(cursorPath, "utf8")) as {
+      mcpServers: Record<string, unknown>;
+    };
+    expect(written.mcpServers).not.toHaveProperty("sample");
+    expect(written.mcpServers).toHaveProperty("unrelated");
+    await expect(access(directory)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await store.all()).toEqual([]);
+  });
+
+  it.each(["none", "cursor-json", "cursor-human"] as const)(
+    "removes a shared Copilot entry with reference mode=%s",
+    async (mode) => {
+      const sharedWithCursor = mode !== "none";
+      const human = mode === "cursor-human";
+      const { home, env } = await isolatedEnvironment();
+      const project = join(home, "workspace");
+      const copilotPath = join(home, ".copilot", "mcp-config.json");
+      const cursorPath = join(home, ".cursor", "mcp.json");
+      const installRoot = join(env.MCPGET_DATA_DIR, "installations");
+      const directory = managedInstallPath(
+        "@fixture/server",
+        undefined,
+        installRoot,
+      );
+      const executable = join(directory, "server.js");
+      const serverId = "fixture/server";
+      const configName = "sample";
+      env.MCPGET_COPILOT_CONFIG_PATH = copilotPath;
+      env.MCPGET_CLAUDE_CODE_CONFIG_PATH = join(home, ".claude.json");
+      await mkdir(project, { recursive: true });
+      await mkdir(join(home, ".copilot"), { recursive: true });
+      await mkdir(join(home, ".cursor"), { recursive: true });
+      await mkdir(directory, { recursive: true });
+      await writeFile(executable, "fixture");
+      const selectedConfig = JSON.stringify({
+        account: "preserve",
+        mcpServers: {
+          sample: { command: "node", args: [executable] },
+          unrelated: { command: "node", args: ["keep.js"] },
+        },
+      });
+      const cursorConfig = JSON.stringify({
+        mcpServers: sharedWithCursor
+          ? {
+              sample: { command: "node", args: [executable] },
+              unrelated: { command: "node", args: ["keep.js"] },
+            }
+          : { unrelated: { command: "node", args: ["keep.js"] } },
+      });
+      await writeFile(copilotPath, selectedConfig);
+      await writeFile(cursorPath, cursorConfig);
+      const clients: Array<"copilot-vscode" | "copilot-cli" | "cursor"> = [
+        "copilot-vscode",
+        "copilot-cli",
+      ];
+      if (sharedWithCursor) clients.push("cursor");
+      await writeFile(
+        join(directory, "mcpget-installation.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          packageIdentifier: "@fixture/server",
+          installedVersion: "1.0.0",
+          installationType: "npm",
+          installationLocation: directory,
+          installedAt: new Date().toISOString(),
+          servers: [
+            {
+              serverIdentifier: serverId,
+              serverName: "Sample",
+              clients,
+              configurationEntries: [configName],
+              verificationStatus: "verified",
+            },
+          ],
+        }),
+      );
+      const store = new InstallationStateStore(
+        join(home, ".mcpget", "installations.json"),
+      );
+      for (const client of clients) {
+        await store.put(
+          createInstallationRecord({
+            id: serverId,
+            serverIdentifier: serverId,
+            displayName: "Sample",
+            client,
+            source: "fixture",
+            strategy: "managed",
+            configName,
+            configPath: client === "cursor" ? cursorPath : copilotPath,
+            configScope: "user",
+            installationPath: directory,
+            packageIdentifier: "@fixture/server",
+          }),
+        );
+      }
+
+      if (mode === "cursor-json") {
+        const listing = run(["list"], env, project);
+        expect(listing.status).toBe(0);
+        expect(listing.stdout.match(/- sample/g)).toHaveLength(3);
+        expect(listing.stdout).toContain("GitHub Copilot in VS Code");
+        expect(listing.stdout).toContain("GitHub Copilot CLI");
+        expect(listing.stdout).toContain("Cursor");
+        expect(listing.stdout).toContain("Managed");
+        expect(listing.stdout).not.toContain(copilotPath);
+        const verbose = run(
+          ["list", "copilot-vscode", "--verbose"],
+          env,
+          project,
+        );
+        expect(verbose.status).toBe(0);
+        expect(verbose.stdout.replace(/\s/g, "")).toContain(
+          copilotPath.replace(/\s/g, ""),
+        );
+        expect(verbose.stdout).toContain("Executable path:");
+        expect(verbose.stdout).toContain("fixture/server");
+        await writeFile(
+          copilotPath,
+          JSON.stringify({
+            mcpServers: {
+              sample: { command: "node", args: ["different.js"] },
+            },
+          }),
+        );
+        const changed = run(["list", "copilot-vscode"], env, project);
+        expect(changed.status).toBe(0);
+        expect(changed.stdout).toContain("External / changed");
+        expect(changed.stdout).toContain("Configuration changed");
+        await writeFile(copilotPath, selectedConfig);
+      }
+
+      const denied = run(
+        ["remove", configName, "copilot-vscode", "--yes", "--json"],
+        env,
+        project,
+      );
+      expect(denied.status).toBe(4);
+      expect(parseJson(denied)).toMatchObject({
+        ok: false,
+        error: {
+          code: "MISSING_REQUIRED_INPUT",
+          message: expect.stringContaining("--confirm-shared"),
+        },
+      });
+      expect(await readFile(copilotPath, "utf8")).toBe(selectedConfig);
+      expect(await readFile(cursorPath, "utf8")).toBe(cursorConfig);
+
+      const removed = run(
+        [
+          "remove",
+          configName,
+          "copilot-vscode",
+          "--yes",
+          "--confirm-shared",
+          ...(human ? [] : ["--json"]),
+        ],
+        env,
+        project,
+      );
+      expect(removed.status).toBe(0);
+      if (human) {
+        expect(removed.stderr).toBe("");
+        expect(removed.stdout).toContain(
+          "Package retained because it is still referenced by:",
+        );
+        expect(removed.stdout).toContain("Cursor (user scope): sample");
+      } else {
+        expect(
+          parseJson(
+            removed,
+            "Shared configuration: removal affects GitHub Copilot in VS Code and GitHub Copilot CLI.\n",
+          ),
+        ).toMatchObject({
+          ok: true,
+          data: {
+            removed: true,
+            affectedClients: expect.arrayContaining([
+              "copilot-vscode",
+              "copilot-cli",
+            ]),
+            packageKept: sharedWithCursor,
+            packageRemoved: !sharedWithCursor,
+          },
+        });
+      }
+      const written = JSON.parse(await readFile(copilotPath, "utf8")) as {
+        account: string;
+        mcpServers: Record<string, unknown>;
+      };
+      expect(written.account).toBe("preserve");
+      expect(written.mcpServers).not.toHaveProperty(configName);
+      expect(written.mcpServers).toHaveProperty("unrelated");
+      expect(await readFile(cursorPath, "utf8")).toBe(cursorConfig);
+      expect((await store.all()).map((record) => record.client)).toEqual(
+        sharedWithCursor ? ["cursor"] : [],
+      );
+      if (sharedWithCursor) {
+        expect(await readManagedPackageMetadata(directory)).toMatchObject({
+          servers: [
+            {
+              clients: ["cursor"],
+              configurationEntries: [configName],
+            },
+          ],
+        });
+      } else {
+        await expect(access(directory)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      }
+
+      const repeated = run(
+        [
+          "remove",
+          configName,
+          "copilot-vscode",
+          "--yes",
+          "--confirm-shared",
+          "--json",
+        ],
+        env,
+        project,
+      );
+      expect(repeated.status).toBe(2);
+      expect(parseJson(repeated)).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_INPUT" },
+      });
+      expect(await readFile(cursorPath, "utf8")).toBe(cursorConfig);
+    },
+    30_000,
+  );
+
   it("installs Copilot project scope without changing user or unrelated project state", async () => {
     const isolated = await isolatedEnvironment("primary");
     const project = join(isolated.home, "workspace");
@@ -188,6 +628,13 @@ describe("MCPGet built CLI agent workflow", () => {
     const listPayload = parseJson(list);
     expectEnvelope(listPayload, "list", true);
     expect(listPayload.data.count).toBe(2);
+    const listVerbose = run(
+      ["list", "copilot-vscode", "--scope", "project", "--json", "--verbose"],
+      { ...isolated.env, PWD: project },
+      project,
+    );
+    expect(listVerbose.status).toBe(0);
+    expect(parseJson(listVerbose)).toEqual(listPayload);
 
     const inspect = run(
       ["inspect", "com.notion/acceptance-test", "--for", "notion", "--json"],
@@ -216,12 +663,16 @@ describe("MCPGet built CLI agent workflow", () => {
         "--scope",
         "project",
         "--yes",
+        "--confirm-shared",
         "--json",
       ],
       { ...isolated.env, PWD: project },
       project,
     );
     expect(remove.status).toBe(0);
+    expect(remove.stderr).toBe(
+      "Shared configuration: removal affects GitHub Copilot in VS Code and GitHub Copilot CLI.\n",
+    );
     const remaining = JSON.parse(
       await readFile(join(project, ".mcp.json"), "utf8"),
     ) as { account: string; mcpServers: Record<string, unknown> };
@@ -320,12 +771,16 @@ describe("MCPGet built CLI agent workflow", () => {
         "notion-acceptance-test-mcp",
         "copilot-cli",
         "--yes",
+        "--confirm-shared",
         "--json",
       ],
       isolated.env,
     );
     expect(remove.status).toBe(0);
-    const removePayload = parseJson(remove);
+    const removePayload = parseJson(
+      remove,
+      "Shared configuration: removal affects GitHub Copilot CLI and GitHub Copilot in VS Code.\n",
+    );
     expectEnvelope(removePayload, "remove", true);
 
     const remaining = JSON.parse(
@@ -336,6 +791,11 @@ describe("MCPGet built CLI agent workflow", () => {
     expect(remaining.mcpServers).not.toHaveProperty(
       "notion-acceptance-test-mcp",
     );
+    expect(
+      await new InstallationStateStore(
+        join(isolated.home, ".mcpget", "installations.json"),
+      ).all(),
+    ).toEqual([]);
 
     const recover = run(["recover", "--yes", "--json"], isolated.env);
     expect([0, 1]).toContain(recover.status);
@@ -586,12 +1046,24 @@ describe("MCPGet built CLI agent workflow", () => {
         expect(json.stdout).not.toContain(secret);
       }
 
-      const human = run(["list", configuration.client], isolated.env);
+      const human = run(
+        ["list", configuration.client, "--verbose"],
+        isolated.env,
+      );
       expect(human.status).toBe(0);
       expect(human.stderr).toBe("");
       expect(human.stdout).toContain("region=us");
       for (const secret of secrets) {
         expect(human.stdout).not.toContain(secret);
+      }
+      const defaultDoctor = run(
+        ["doctor", configuration.client],
+        isolated.env,
+      );
+      expect(defaultDoctor.status).toBe(0);
+      expect(defaultDoctor.stdout).not.toContain("region=us");
+      for (const secret of secrets) {
+        expect(defaultDoctor.stdout).not.toContain(secret);
       }
       expect(await readFile(configuration.path, "utf8")).toBe(
         configuration.contents,

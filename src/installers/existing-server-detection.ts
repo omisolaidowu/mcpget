@@ -23,6 +23,7 @@ export function detectExistingServerMatches(
   proposedPackageIdentifier: string | undefined,
   registrations: ExistingServerRegistration[],
   records: InstallationRecord[],
+  proposedManagedPath?: string,
 ): ExistingServerMatch[] {
   const matches: ExistingServerMatch[] = [];
   const seenCopilotTargets = new Set<string>();
@@ -97,13 +98,34 @@ export function detectExistingServerMatches(
       arraysEqual(existing.arguments, proposedRegistration.arguments);
     const { name, configPath, configScope } = registration;
 
+    if (
+      sameRegistryIdentity &&
+      proposedManagedPath &&
+      (!state?.installationPath ||
+        normalizeCommand(state.installationPath) !==
+          normalizeCommand(proposedManagedPath))
+    ) {
+      matches.push({
+        classification:
+          name === proposed.name ? "name_conflict" : "possible_duplicate",
+        name,
+        configPath,
+        configScope,
+        reason:
+          "The same project is configured from a different or unverified installation source.",
+      });
+      continue;
+    }
+
     if (sameRegistryIdentity) {
       matches.push({
         classification: "confirmed_duplicate",
         name,
         configPath,
         configScope,
-        reason: "The same Official MCP Registry identity is already recorded.",
+        reason: proposedManagedPath
+          ? "The same project and managed installation source are already recorded."
+          : "The same Official MCP Registry identity is already recorded.",
       });
     } else if (name === proposed.name) {
       if (conflictingRegistryIdentity) {

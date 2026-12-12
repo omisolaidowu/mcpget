@@ -1,11 +1,15 @@
 import {
   mkdtemp,
   mkdir,
+  copyFile,
   readFile,
   readdir,
+  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -14,7 +18,9 @@ import { OperationJournal } from "../../src/installers/operation-journal.js";
 import {
   cleanupOrphanedManagedPackage,
   inspectManagedPackages,
+  managedGitHubInstallPath,
   managedInstallPath,
+  managedPythonInstallPath,
   readManagedPackageMetadata,
   releaseManagedAssociation,
   updateManagedMetadata,
@@ -32,6 +38,7 @@ import {
   sha256,
 } from "../../src/installers/config-backup.js";
 import { CodexAdapter } from "../../src/installers/codex-adapter.js";
+import { ClaudeCodeAdapter } from "../../src/installers/claude-code-adapter.js";
 import { JsonClientAdapter } from "../../src/installers/json-client-adapter.js";
 import { createInstallationRecord } from "../../src/models/installation.js";
 import type {
@@ -83,6 +90,342 @@ function adapter(
 }
 
 describe("installation recovery journal", () => {
+  it("recognizes the managed quarantine naming pattern and preserves contents and journal", async () => {
+    const root = await temporaryDirectory("mcpget-quarantine-evidence-");
+    const installRoot = path.join(root, "installations");
+    const quarantine = path.join(
+      installRoot,
+      `${"a".repeat(24)}.quarantine-fixture`,
+    );
+    const configPath = path.join(root, "cursor.json");
+    await mkdir(path.join(quarantine, "package"), { recursive: true });
+    await writeFile(path.join(quarantine, "package", "partial"), "preserve");
+    await writeFile(configPath, JSON.stringify({ mcpServers: {} }));
+    const journal = new OperationJournal(path.join(root, "operations"));
+    const operation = await journal.begin({
+      kind: "install",
+      client: "cursor",
+      configPath,
+      configScope: "user",
+      configName: "sample",
+      serverIdentifier: "fixture/server",
+      installationPath: path.join(quarantine, "package"),
+    });
+    const dependencies = {
+      adapters: [new JsonClientAdapter("cursor", "Cursor", configPath)],
+      stateStore: new InstallationStateStore(path.join(root, "state.json")),
+      journal,
+      installRoot,
+    };
+    const findings = await inspectRecoveryState(dependencies);
+    expect(findings).toContainEqual(
+      expect.objectContaining({
+        kind: "possible_quarantine",
+        status: "ambiguous",
+        path: quarantine,
+        detail: expect.stringContaining("managed quarantine naming pattern"),
+      }),
+    );
+    expect(findings).toContainEqual(
+      expect.objectContaining({
+        kind: "managed_directory_without_metadata",
+        path: quarantine,
+      }),
+    );
+    expect(await recoverPendingOperations(dependencies)).toContainEqual(
+      expect.objectContaining({
+        operationId: operation.id,
+        status: "blocked",
+        detail: expect.stringContaining("possible quarantine"),
+      }),
+    );
+    expect(await journal.list()).toContainEqual(
+      expect.objectContaining({ id: operation.id }),
+    );
+    expect(
+      await readFile(path.join(quarantine, "package", "partial"), "utf8"),
+    ).toBe("preserve");
+  });
+
+  it("checks all inspected scopes before classifying a managed association as unverified", async () => {
+    const root = await temporaryDirectory("mcpget-recovery-scopes-");
+    const installRoot = path.join(root, "installations");
+    const directory = managedInstallPath(
+      "@fixture/server",
+      undefined,
+      installRoot,
+    );
+    const userPath = path.join(root, "user.json");
+    const projectPath = path.join(root, "project.json");
+    await mkdir(directory, { recursive: true });
+    await writeFile(userPath, JSON.stringify({ mcpServers: {} }));
+    await writeFile(
+      projectPath,
+      JSON.stringify({
+        mcpServers: {
+          sample: {
+            command: "node",
+            args: [path.join(directory, "server.js")],
+          },
+        },
+      }),
+    );
+    await writeFile(
+      path.join(directory, "mcpget-installation.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packageIdentifier: "@fixture/server",
+        installedVersion: "1.0.0",
+        installationType: "npm",
+        installationLocation: directory,
+        installedAt: new Date().toISOString(),
+        servers: [
+          {
+            serverIdentifier: "fixture/server",
+            serverName: "Sample",
+            clients: ["cursor"],
+            configurationEntries: ["sample"],
+            verificationStatus: "verified",
+          },
+        ],
+      }),
+    );
+    const user = new JsonClientAdapter("cursor", "Cursor", userPath);
+    const project = new JsonClientAdapter(
+      "cursor",
+      "Cursor",
+      projectPath,
+      undefined,
+      "project",
+      "mcpServers",
+    );
+    const dependencies = {
+      stateStore: new InstallationStateStore(path.join(root, "state.json")),
+      journal: new OperationJournal(path.join(root, "operations")),
+      installRoot,
+    };
+    const limited = await inspectRecoveryState({
+      ...dependencies,
+      adapters: [user],
+    });
+    expect(limited).toContainEqual(
+      expect.objectContaining({
+        kind: "stale_managed_association",
+        status: "incomplete",
+        path: directory,
+        detail: expect.stringContaining("could not be verified"),
+      }),
+    );
+    const full = await inspectRecoveryState({
+      ...dependencies,
+      adapters: [user, project],
+    });
+    expect(
+      full.some(
+        (finding) =>
+          finding.kind === "stale_managed_association" &&
+          finding.path === directory,
+      ),
+    ).toBe(false);
+  });
+
+  it("keeps client scopes distinct when they share one configuration file", async () => {
+    const root = await temporaryDirectory("mcpget-recovery-shared-scopes-");
+    const configPath = path.join(root, ".claude.json");
+    const projectRoot = path.join(root, "project");
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        mcpServers: { global: { command: "node" } },
+        projects: {
+          [projectRoot]: { mcpServers: { local: { command: "node" } } },
+        },
+      }),
+    );
+    const store = new InstallationStateStore(path.join(root, "state.json"));
+    for (const scope of ["user", "local"] as const) {
+      const name = scope === "user" ? "global" : "local";
+      await store.put(
+        createInstallationRecord({
+          id: name,
+          serverIdentifier: name,
+          displayName: name,
+          client: "claude-code",
+          source: "fixture",
+          strategy: "ephemeral",
+          configName: name,
+          configPath,
+          configScope: scope,
+          ...(scope === "local" ? { projectRoot } : {}),
+        }),
+      );
+      await store.put(
+        createInstallationRecord({
+          id: `missing-${scope}`,
+          serverIdentifier: `missing-${scope}`,
+          displayName: "Missing",
+          client: "claude-code",
+          source: "fixture",
+          strategy: "ephemeral",
+          configName: "missing",
+          configPath,
+          configScope: scope,
+          ...(scope === "local" ? { projectRoot } : {}),
+        }),
+      );
+    }
+    let attribution = new Map<string, string>();
+    const findings = await inspectRecoveryState({
+      adapters: [
+        new ClaudeCodeAdapter(configPath, "user"),
+        new ClaudeCodeAdapter(configPath, "local", projectRoot),
+      ],
+      stateStore: store,
+      journal: new OperationJournal(path.join(root, "operations")),
+      installRoot: path.join(root, "installations"),
+      onInspectionSnapshot: (snapshot) => {
+        attribution = new Map(
+          [...snapshot.recordFindings]
+            .filter(([finding]) => finding.kind === "stale_installation_record")
+            .map(([, record]) => [record.id, record.configScope ?? "unknown"]),
+        );
+      },
+    });
+    expect(
+      findings.filter(
+        (finding) =>
+          finding.kind === "stale_installation_record" &&
+          finding.server !== "missing",
+      ),
+    ).toEqual([]);
+    expect(
+      findings.filter(
+        (finding) =>
+          finding.kind === "stale_installation_record" &&
+          finding.server === "missing",
+      ),
+    ).toHaveLength(2);
+    expect(Object.fromEntries(attribution)).toEqual({
+      "missing-user": "user",
+      "missing-local": "local",
+    });
+  });
+
+  it("recovers every affected shared client without detaching another client's reference", async () => {
+    const root = await temporaryDirectory("mcpget-recovery-shared-remove-");
+    const configPath = path.join(root, "copilot.json");
+    const cursorPath = path.join(root, "cursor.json");
+    const installRoot = path.join(root, "installations");
+    const directory = managedInstallPath(
+      "@fixture/server",
+      undefined,
+      installRoot,
+    );
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, "server.js"), "fixture");
+    await writeFile(
+      path.join(directory, "mcpget-installation.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packageIdentifier: "@fixture/server",
+        installedVersion: "1.0.0",
+        installationType: "npm",
+        installationLocation: directory,
+        installedAt: new Date().toISOString(),
+        servers: [
+          {
+            serverIdentifier: "fixture/server",
+            serverName: "Sample",
+            clients: ["copilot-vscode", "copilot-cli", "cursor"],
+            configurationEntries: ["sample"],
+            verificationStatus: "verified",
+          },
+        ],
+      }),
+    );
+    await writeFile(configPath, JSON.stringify({ mcpServers: {} }));
+    const cursorConfig = JSON.stringify({
+      mcpServers: {
+        sample: { command: "node", args: [path.join(directory, "server.js")] },
+      },
+    });
+    await writeFile(cursorPath, cursorConfig);
+    const vscode = new JsonClientAdapter(
+      "copilot-vscode",
+      "GitHub Copilot in VS Code",
+      configPath,
+    );
+    const cli = new JsonClientAdapter(
+      "copilot-cli",
+      "GitHub Copilot CLI",
+      configPath,
+    );
+    const cursor = new JsonClientAdapter("cursor", "Cursor", cursorPath);
+    const store = new InstallationStateStore(path.join(root, "state.json"));
+    const journal = new OperationJournal(path.join(root, "operations"));
+    for (const client of ["copilot-vscode", "copilot-cli", "cursor"] as const) {
+      await store.put(
+        createInstallationRecord({
+          id: "fixture/server",
+          serverIdentifier: "fixture/server",
+          displayName: "Sample",
+          client,
+          source: "fixture",
+          strategy: "managed",
+          installationPath: directory,
+          packageIdentifier: "@fixture/server",
+          configName: "sample",
+          configPath: client === "cursor" ? cursorPath : configPath,
+          configScope: "user",
+        }),
+      );
+    }
+    const operation = await journal.begin({
+      kind: "remove",
+      client: "copilot-vscode",
+      affectedClients: ["copilot-vscode", "copilot-cli"],
+      configPath,
+      configName: "sample",
+      serverIdentifier: "fixture/server",
+      installationPath: directory,
+      packageIdentifier: "@fixture/server",
+    });
+    await journal.advance(operation.id, "configuration_written");
+    const dependencies = {
+      stateStore: store,
+      journal,
+      installRoot,
+      skipPackageCleanup: true,
+    };
+    expect(
+      await recoverPendingOperations({ ...dependencies, adapters: [vscode] }),
+    ).toContainEqual(
+      expect.objectContaining({ operationId: operation.id, status: "blocked" }),
+    );
+    expect(await journal.list()).toHaveLength(1);
+    expect(await store.all()).toHaveLength(3);
+
+    expect(
+      await recoverPendingOperations({
+        ...dependencies,
+        adapters: [vscode, cli, cursor],
+      }),
+    ).toContainEqual(
+      expect.objectContaining({
+        operationId: operation.id,
+        status: "reconciled",
+      }),
+    );
+    expect((await store.all()).map((record) => record.client)).toEqual([
+      "cursor",
+    ]);
+    expect(await readManagedPackageMetadata(directory)).toMatchObject({
+      servers: [{ clients: ["cursor"], configurationEntries: ["sample"] }],
+    });
+    expect(await readFile(cursorPath, "utf8")).toBe(cursorConfig);
+    expect(await journal.list()).toEqual([]);
+  });
+
   it("reports interrupted operations without exposing configuration environment values", async () => {
     const root = await temporaryDirectory("mcpget-recovery-report-");
     const journal = new OperationJournal(path.join(root, "operations"));
@@ -862,6 +1205,7 @@ describe("installation recovery journal", () => {
       adapters: [client],
       stateStore: store,
       journal,
+      installRoot: path.join(root, "installations"),
     });
 
     const recovered = await store.get("sample-id", "codex");
@@ -902,6 +1246,7 @@ describe("installation recovery journal", () => {
       adapters: [client],
       stateStore: store,
       journal,
+      installRoot: path.join(root, "installations"),
     });
 
     expect(actions[0]?.status).toBe("reconciled");
@@ -909,6 +1254,411 @@ describe("installation recovery journal", () => {
     expect(await journal.list()).toEqual([]);
     expect(await client.read()).toEqual({});
   });
+
+  it("retains a removal journal and state when managed files remain without metadata", async () => {
+    const root = await temporaryDirectory("mcpget-recovery-missing-metadata-");
+    const configPath = path.join(root, "config.json");
+    const installRoot = path.join(root, "installations");
+    const directory = managedPythonInstallPath(
+      "sample",
+      undefined,
+      installRoot,
+    );
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, "remaining.exe"), "fixture");
+    const client = adapter(configPath, {});
+    const store = new InstallationStateStore(path.join(root, "state.json"));
+    const journal = new OperationJournal(path.join(root, "operations"));
+    const record = createInstallationRecord({
+      id: "sample-id",
+      serverIdentifier: "sample-id",
+      displayName: "Sample",
+      client: "codex",
+      source: "registry",
+      strategy: "managed",
+      installationPath: directory,
+      packageIdentifier: "sample",
+      configName: "sample",
+      configPath,
+      configScope: "user",
+    });
+    await store.put(record);
+    const operation = await journal.begin({
+      kind: "remove",
+      client: "codex",
+      configPath,
+      configName: "sample",
+      serverIdentifier: "sample-id",
+      installationPath: directory,
+      packageIdentifier: "sample",
+    });
+
+    const actions = await recoverPendingOperations({
+      adapters: [client],
+      stateStore: store,
+      journal,
+      installRoot,
+      skipPackageCleanup: true,
+    });
+
+    expect(actions).toContainEqual(
+      expect.objectContaining({
+        operationId: operation.id,
+        status: "blocked",
+        detail: expect.stringContaining("without valid ownership metadata"),
+      }),
+    );
+    expect(await store.get("sample-id", "codex", configPath)).toBeDefined();
+    expect(await journal.list()).toHaveLength(1);
+    await expect(
+      releaseManagedAssociation(
+        directory,
+        "sample-id",
+        "codex",
+        "sample",
+        installRoot,
+        [],
+      ),
+    ).rejects.toThrow("without ownership metadata");
+    expect(await readFile(path.join(directory, "remaining.exe"), "utf8")).toBe(
+      "fixture",
+    );
+  });
+
+  it("retains an interrupted GitHub install until its unverified directory is moved aside", async () => {
+    const root = await temporaryDirectory("mcpget-recovery-stale-github-");
+    const configPath = path.join(root, "config.json");
+    const installRoot = path.join(root, "installations");
+    const directory = managedGitHubInstallPath(
+      {
+        type: "python",
+        identifier: "sample",
+        entryPoint: "sample",
+        entryTarget: "sample:main",
+        repositoryUrl: "https://github.com/acme/sample",
+        commitSha: "a".repeat(40),
+      },
+      installRoot,
+    );
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, "partial"), "preserve");
+    const client = adapter(configPath, {});
+    const store = new InstallationStateStore(path.join(root, "state.json"));
+    const journal = new OperationJournal(path.join(root, "operations"));
+    const record = createInstallationRecord({
+      id: "github:sample",
+      serverIdentifier: "github:sample",
+      displayName: "Sample",
+      client: "codex",
+      source: "github",
+      strategy: "managed",
+      installationPath: directory,
+      packageIdentifier: "sample",
+      configName: "sample",
+      configPath,
+      configScope: "user",
+    });
+    await store.put(record);
+    const operation = await journal.begin({
+      kind: "install",
+      client: "codex",
+      configPath,
+      configName: "sample",
+      serverIdentifier: "github:sample",
+      installationPath: directory,
+      packageIdentifier: "sample",
+    });
+    const dependencies = {
+      adapters: [client],
+      stateStore: store,
+      journal,
+      installRoot,
+      skipPackageCleanup: true,
+    };
+
+    expect(await recoverPendingOperations(dependencies)).toContainEqual(
+      expect.objectContaining({
+        operationId: operation.id,
+        status: "blocked",
+        detail: expect.stringContaining("without valid ownership metadata"),
+      }),
+    );
+    expect(await store.get("github:sample", "codex", configPath)).toEqual(
+      record,
+    );
+    expect(await journal.list()).toHaveLength(1);
+    const metadataPath = path.join(directory, "mcpget-installation.json");
+    await writeFile(metadataPath, "{ malformed");
+    expect(await recoverPendingOperations(dependencies)).toContainEqual(
+      expect.objectContaining({
+        operationId: operation.id,
+        status: "blocked",
+        detail: expect.stringContaining("metadata is malformed"),
+      }),
+    );
+    expect(await readFile(metadataPath, "utf8")).toBe("{ malformed");
+    await rm(metadataPath);
+    const quarantined = path.join(root, "quarantined");
+    await rename(directory, quarantined);
+    expect(await recoverPendingOperations(dependencies)).toContainEqual(
+      expect.objectContaining({
+        operationId: operation.id,
+        status: "reconciled",
+      }),
+    );
+    expect(await journal.list()).toEqual([]);
+    expect(await readFile(path.join(quarantined, "partial"), "utf8")).toBe(
+      "preserve",
+    );
+  });
+
+  it("keeps a configured PyPI installation distinct from an interrupted GitHub source", async () => {
+    const root = await temporaryDirectory("mcpget-recovery-distinct-source-");
+    const configPath = path.join(root, "config.json");
+    const installRoot = path.join(root, "installations");
+    const pypi = managedPythonInstallPath("sample", "1.0.0", installRoot);
+    const github = managedGitHubInstallPath(
+      {
+        type: "python",
+        identifier: "sample",
+        entryPoint: "sample",
+        entryTarget: "sample:main",
+        repositoryUrl: "https://github.com/acme/sample",
+        commitSha: "a".repeat(40),
+      },
+      installRoot,
+    );
+    expect(pypi).not.toBe(github);
+    await mkdir(pypi, { recursive: true });
+    await mkdir(github, { recursive: true });
+    await writeFile(path.join(github, "partial"), "preserve");
+    await writeFile(
+      path.join(pypi, "mcpget-installation.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packageIdentifier: "sample",
+        requestedVersion: "1.0.0",
+        installedVersion: "1.0.0",
+        installationType: "python",
+        python: { entryPoint: "sample", entryTarget: "sample:main" },
+        installationLocation: pypi,
+        installedAt: new Date().toISOString(),
+        servers: [
+          {
+            serverIdentifier: "github:sample",
+            serverName: "Sample",
+            clients: ["codex"],
+            configurationEntries: ["sample"],
+            verificationStatus: "verified",
+          },
+        ],
+      }),
+    );
+    const entries: Record<string, ServerConfiguration> = {
+      sample: { name: "sample", command: path.join(pypi, "server.exe") },
+      unrelated: { name: "unrelated", command: "node" },
+    };
+    const client = adapter(configPath, entries);
+    const store = new InstallationStateStore(path.join(root, "state.json"));
+    const journal = new OperationJournal(path.join(root, "operations"));
+    const record = createInstallationRecord({
+      id: "github:sample",
+      serverIdentifier: "github:sample",
+      displayName: "Sample",
+      client: "codex",
+      source: "pypi",
+      strategy: "managed",
+      installationPath: pypi,
+      packageIdentifier: "sample",
+      configName: "sample",
+      configPath,
+      configScope: "user",
+    });
+    await store.put(record);
+    const operation = await journal.begin({
+      kind: "install",
+      client: "codex",
+      configPath,
+      configName: "sample",
+      serverIdentifier: "github:sample",
+      installationPath: github,
+      packageIdentifier: "sample",
+    });
+    const dependencies = {
+      adapters: [client],
+      stateStore: store,
+      journal,
+      installRoot,
+      skipPackageCleanup: true,
+    };
+    expect(await recoverPendingOperations(dependencies)).toContainEqual(
+      expect.objectContaining({
+        operationId: operation.id,
+        status: "blocked",
+      }),
+    );
+    expect(await store.get("github:sample", "codex", configPath)).toEqual(
+      record,
+    );
+    const quarantined = path.join(root, "quarantined");
+    await rename(github, quarantined);
+    expect(await recoverPendingOperations(dependencies)).toContainEqual(
+      expect.objectContaining({
+        operationId: operation.id,
+        status: "already_consistent",
+      }),
+    );
+    expect(await store.get("github:sample", "codex", configPath)).toEqual(
+      record,
+    );
+    expect(await client.read()).toEqual(entries);
+    expect(await readManagedPackageMetadata(pypi)).toMatchObject({
+      installationType: "python",
+      requestedVersion: "1.0.0",
+    });
+    expect(await journal.list()).toEqual([]);
+    expect(await readFile(path.join(quarantined, "partial"), "utf8")).toBe(
+      "preserve",
+    );
+  });
+
+  it.runIf(process.platform === "win32")(
+    "retains a locked managed executable and retries recovery after its process exits",
+    async () => {
+      const root = await temporaryDirectory("mcpget-recovery-running-exe-");
+      const configPath = path.join(root, "config.json");
+      const installRoot = path.join(root, "installations");
+      const directory = managedPythonInstallPath(
+        "sample",
+        undefined,
+        installRoot,
+      );
+      const scripts = path.join(directory, "venv", "Scripts");
+      await mkdir(scripts, { recursive: true });
+      const executable = path.join(scripts, "sample.exe");
+      const marker = path.join(directory, "keep-until-stopped.txt");
+      await copyFile(process.execPath, executable);
+      await writeFile(marker, "fixture");
+      await writeFile(
+        path.join(directory, "mcpget-installation.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          packageIdentifier: "sample",
+          installedVersion: "1.0.0",
+          installationType: "python",
+          python: { entryPoint: "sample", entryTarget: "sample:main" },
+          installationLocation: directory,
+          installedAt: new Date().toISOString(),
+          servers: [
+            {
+              serverIdentifier: "sample-id",
+              serverName: "Sample",
+              clients: ["codex"],
+              configurationEntries: ["sample"],
+              verificationStatus: "verified",
+            },
+          ],
+        }),
+      );
+      const client = adapter(configPath, {});
+      const store = new InstallationStateStore(path.join(root, "state.json"));
+      const journal = new OperationJournal(path.join(root, "operations"));
+      const record = createInstallationRecord({
+        id: "sample-id",
+        serverIdentifier: "sample-id",
+        displayName: "Sample",
+        client: "codex",
+        source: "registry",
+        strategy: "managed",
+        installationPath: directory,
+        packageIdentifier: "sample",
+        configName: "sample",
+        configPath,
+        configScope: "user",
+      });
+      await store.put(record);
+      const operation = await journal.begin({
+        kind: "remove",
+        client: "codex",
+        configPath,
+        configName: "sample",
+        serverIdentifier: "sample-id",
+        installationPath: directory,
+        packageIdentifier: "sample",
+      });
+      const child = spawn(
+        executable,
+        ["-e", 'process.stdout.write("ready");setInterval(()=>{},1000)'],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      try {
+        await once(child.stdout!, "data");
+        await expect(
+          releaseManagedAssociation(
+            directory,
+            "sample-id",
+            "codex",
+            "sample",
+            installRoot,
+            [client],
+          ),
+        ).rejects.toThrow("executable is in use");
+        expect(await readFile(marker, "utf8")).toBe("fixture");
+        expect(await readManagedPackageMetadata(directory)).toMatchObject({
+          servers: [],
+        });
+        const dependencies = {
+          adapters: [client],
+          stateStore: store,
+          journal,
+          installRoot,
+        };
+        const start = Date.now();
+        const blocked = await recoverPendingOperations(dependencies);
+        expect(Date.now() - start).toBeGreaterThanOrEqual(1000);
+        expect(blocked).toContainEqual(
+          expect.objectContaining({
+            operationId: operation.id,
+            status: "blocked",
+            detail: expect.stringContaining("executable is in use"),
+          }),
+        );
+        expect(await readFile(marker, "utf8")).toBe("fixture");
+        expect(await readManagedPackageMetadata(directory)).toBeDefined();
+        expect(await store.get("sample-id", "codex", configPath)).toBeDefined();
+        expect(await journal.list()).toHaveLength(1);
+
+        const exited = once(child, "exit");
+        const timer = setTimeout(() => child.kill(), 250);
+        let recovered;
+        try {
+          recovered = await recoverPendingOperations(dependencies);
+          await exited;
+        } finally {
+          clearTimeout(timer);
+        }
+        expect(recovered).toContainEqual(
+          expect.objectContaining({
+            operationId: operation.id,
+            status: "reconciled",
+          }),
+        );
+        expect(
+          await store.get("sample-id", "codex", configPath),
+        ).toBeUndefined();
+        expect(await journal.list()).toEqual([]);
+        await expect(readdir(directory)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill();
+          await once(child, "exit");
+        }
+      }
+    },
+    30_000,
+  );
 });
 
 describe("managed package metadata recovery safety", () => {
@@ -993,8 +1743,15 @@ describe("managed package metadata recovery safety", () => {
     );
 
     await expect(
-      releaseManagedAssociation(directory, "missing", "codex", "missing", root),
-    ).resolves.toBe(false);
+      releaseManagedAssociation(
+        directory,
+        "missing",
+        "codex",
+        "missing",
+        root,
+        [],
+      ),
+    ).rejects.toThrow("unreferenced files remain");
     expect(await readdir(directory)).toContain("mcpget-installation.json");
   });
 

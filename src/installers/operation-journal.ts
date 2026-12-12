@@ -28,6 +28,7 @@ export interface PendingOperation {
   kind: OperationKind;
   phase: OperationPhase;
   client: string;
+  affectedClients?: string[];
   configPath: string;
   configScope?: ConfigurationScope;
   projectRoot?: string;
@@ -298,6 +299,13 @@ function isPendingOperation(value: unknown): value is PendingOperation {
       "state_updated",
     ].includes(String(record.phase)) &&
     typeof record.client === "string" &&
+    (record.affectedClients === undefined ||
+      (Array.isArray(record.affectedClients) &&
+        record.affectedClients.length > 0 &&
+        record.affectedClients.every(
+          (client: unknown) => typeof client === "string" && client.length > 0,
+        ) &&
+        record.affectedClients.includes(record.client))) &&
     typeof record.configPath === "string" &&
     (record.configScope === undefined ||
       record.configScope === "user" ||

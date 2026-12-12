@@ -6,10 +6,12 @@ import {
   access,
   lstat,
   mkdir,
+  open,
   readFile,
   readdir,
   realpath,
   rm,
+  rmdir,
   stat,
   writeFile,
 } from "node:fs/promises";
@@ -712,7 +714,7 @@ export async function installManagedGitHub(
       }
       if (existing.length)
         throw new Error(
-          "The managed GitHub directory is not empty and has no valid metadata; inspect it before retrying.",
+          `The managed GitHub directory is not empty and has no valid metadata: ${directory}. It was left unchanged; inspect it before retrying.`,
         );
       await mkdir(directory, { recursive: true });
       try {
@@ -1224,7 +1226,7 @@ export async function updateManagedMetadata(
 export async function releaseManagedAssociation(
   installationPath: string,
   serverIdentifier: string,
-  client: string,
+  client: string | readonly string[],
   configurationEntry?: string,
   installRoot = managedInstallRoot(),
   adapters?: Awaited<ReturnType<typeof getClientAdaptersForContext>>,
@@ -1239,16 +1241,33 @@ export async function releaseManagedAssociation(
   return withFileLock(target, async () => {
     const metadataPath = join(target, "mcpget-installation.json");
     const metadata = await readManagedPackageMetadata(target);
-    if (!metadata) return false;
+    if (!metadata) {
+      if (await isRealManagedDirectory(target))
+        throw new Error(
+          "Managed files remain without ownership metadata; cleanup requires inspection.",
+        );
+      return false;
+    }
     const item = metadata.servers.find(
       (value) => value.serverIdentifier === serverIdentifier,
     );
-    if (!item) return false;
-    if (configurationEntry)
-      item.configurationEntries = item.configurationEntries.filter(
-        (value) => value !== configurationEntry,
-      );
-    item.clients = item.clients.filter((value) => value !== client);
+    if (!item) {
+      if (
+        !metadata.servers.length &&
+        !(await hasManagedPackageReference(target, relevantAdapters))
+      )
+        throw new Error(
+          "The managed association is absent but unreferenced files remain; retry recovery.",
+        );
+      return false;
+    }
+    await removeManagedClientAssociations(
+      item,
+      target,
+      client,
+      configurationEntry,
+      relevantAdapters,
+    );
     if (!item.clients.length && !item.configurationEntries.length)
       metadata.servers = metadata.servers.filter((value) => value !== item);
     if (metadata.servers.length) {
@@ -1259,7 +1278,8 @@ export async function releaseManagedAssociation(
       await writeManagedMetadata(metadataPath, metadata);
       return false;
     }
-    await rm(target, { recursive: true, force: true });
+    await writeManagedMetadata(metadataPath, metadata);
+    await removeManagedPackage(target, metadata);
     return true;
   });
 }
@@ -1267,10 +1287,12 @@ export async function releaseManagedAssociation(
 export async function detachManagedAssociation(
   installationPath: string,
   serverIdentifier: string,
-  client: string,
+  client: string | readonly string[],
   configurationEntry: string | undefined,
   installRoot = managedInstallRoot(),
+  adapters?: Awaited<ReturnType<typeof getClientAdaptersForContext>>,
 ): Promise<boolean> {
+  const relevantAdapters = adapters ?? (await getClientAdaptersForContext());
   const root = resolve(installRoot);
   const target = resolve(installationPath);
   if (target !== root && !target.startsWith(`${root}${sep}`))
@@ -1286,16 +1308,60 @@ export async function detachManagedAssociation(
       (value) => value.serverIdentifier === serverIdentifier,
     );
     if (!item) return false;
-    if (configurationEntry)
-      item.configurationEntries = item.configurationEntries.filter(
-        (value) => value !== configurationEntry,
-      );
-    item.clients = item.clients.filter((value) => value !== client);
+    await removeManagedClientAssociations(
+      item,
+      target,
+      client,
+      configurationEntry,
+      relevantAdapters,
+    );
     if (!item.clients.length && !item.configurationEntries.length)
       metadata.servers = metadata.servers.filter((value) => value !== item);
     await writeManagedMetadata(metadataPath, metadata);
     return true;
   });
+}
+
+async function removeManagedClientAssociations(
+  item: ManagedServerAssociation,
+  target: string,
+  client: string | readonly string[],
+  configurationEntry: string | undefined,
+  adapters: Awaited<ReturnType<typeof getClientAdaptersForContext>>,
+): Promise<void> {
+  const removedClients = new Set(
+    typeof client === "string" ? [client] : client,
+  );
+  const stillReferencedBy = new Set<string>();
+  if (configurationEntry) {
+    for (const adapter of adapters) {
+      if (!item.clients.includes(adapter.id)) continue;
+      try {
+        await access(adapter.configPath());
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      const entry = (await adapter.read())[configurationEntry];
+      if (
+        entry &&
+        configurationTextReferencesPath(JSON.stringify(entry), target)
+      )
+        stillReferencedBy.add(adapter.id);
+    }
+    const uninspectedClients = item.clients.some(
+      (itemClient) =>
+        !removedClients.has(itemClient) &&
+        !adapters.some((adapter) => adapter.id === itemClient),
+    );
+    if (!uninspectedClients && stillReferencedBy.size === 0)
+      item.configurationEntries = item.configurationEntries.filter(
+        (value) => value !== configurationEntry,
+      );
+  }
+  item.clients = item.clients.filter(
+    (value) => !removedClients.has(value) || stillReferencedBy.has(value),
+  );
 }
 
 export async function cleanupOrphanedManagedPackage(
@@ -1316,9 +1382,108 @@ export async function cleanupOrphanedManagedPackage(
     if (!metadata || metadata.servers.length) return false;
     if (await hasManagedPackageReference(target, relevantAdapters))
       return false;
-    await rm(target, { recursive: true, force: true });
+    await removeManagedPackage(target, metadata);
     return true;
   });
+}
+
+async function removeManagedPackage(
+  directory: string,
+  metadata: ManagedMetadata,
+): Promise<void> {
+  if (
+    process.platform === "win32" &&
+    metadata.installationType !== "npm" &&
+    metadata.installationType !== "github-npm"
+  ) {
+    const entryPoint =
+      metadata.python?.entryPoint ?? metadata.github?.entryPoint;
+    if (!entryPoint)
+      throw new Error("The managed Python executable cannot be identified.");
+    let venv: string | undefined;
+    let realVenv: string | undefined;
+    try {
+      venv = await safePythonVenv(directory);
+      realVenv = await realpath(venv);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (venv && realVenv)
+      for (const name of [`${entryPoint}.exe`, "python.exe"]) {
+        const executable = join(venv, "Scripts", name);
+        let actual: string;
+        try {
+          actual = await realpath(executable);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+          throw error;
+        }
+        if (!samePath(actual, join(realVenv, "Scripts", name)))
+          throw new Error("The managed Python executable path is redirected.");
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const handle = await open(actual, "r+");
+            await handle.close();
+            break;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (
+              !["EBUSY", "EPERM", "EACCES"].includes(code ?? "") ||
+              attempt === 5
+            )
+              throw new Error(
+                "The managed Python executable is in use or cannot be checked. Close the client/server and retry recovery.",
+                { cause: error },
+              );
+            await delay(100 * (attempt + 1));
+          }
+        }
+      }
+  }
+  const metadataPath = join(directory, "mcpget-installation.json");
+  for (const name of await readdir(directory)) {
+    if (name === "mcpget-installation.json") continue;
+    await rm(join(directory, name), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
+  }
+  await rm(metadataPath, {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 100,
+  });
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rmdir(directory);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (
+          process.platform !== "win32" ||
+          !["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"].includes(code ?? "") ||
+          attempt === 5
+        )
+          throw error;
+        await delay(100 * (attempt + 1));
+      }
+    }
+  } catch (error) {
+    try {
+      if (await isRealManagedDirectory(directory))
+        await writeManagedMetadata(metadataPath, metadata);
+    } catch (restoreError) {
+      throw new Error(
+        "Managed package cleanup failed and its ownership metadata could not be restored; inspect the installation and recovery journal.",
+        { cause: restoreError },
+      );
+    }
+    throw error;
+  }
 }
 
 export async function hasManagedPackageReference(
@@ -1336,24 +1501,7 @@ export async function hasManagedPackageReference(
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw error;
     }
-    const rawPathForms = [
-      root,
-      root.replace(/\\/g, "/"),
-      root.replace(/\\/g, "\\\\"),
-      JSON.stringify(root).slice(1, -1),
-    ];
-    const comparedConfiguration =
-      process.platform === "win32"
-        ? configurationText.toLowerCase()
-        : configurationText;
-    if (
-      rawPathForms.some((form) =>
-        comparedConfiguration.includes(
-          process.platform === "win32" ? form.toLowerCase() : form,
-        ),
-      )
-    )
-      return true;
+    if (configurationTextReferencesPath(configurationText, root)) return true;
     const entries = await adapter.read();
     for (const entry of Object.values(entries)) {
       const candidates = [entry.command, ...(entry.args ?? [])].filter(
@@ -1369,6 +1517,27 @@ export async function hasManagedPackageReference(
     }
   }
   return false;
+}
+
+function configurationTextReferencesPath(
+  configurationText: string,
+  root: string,
+): boolean {
+  const rawPathForms = [
+    root,
+    root.replace(/\\/g, "/"),
+    root.replace(/\\/g, "\\\\"),
+    JSON.stringify(root).slice(1, -1),
+  ];
+  const comparedConfiguration =
+    process.platform === "win32"
+      ? configurationText.toLowerCase()
+      : configurationText;
+  return rawPathForms.some((form) =>
+    comparedConfiguration.includes(
+      process.platform === "win32" ? form.toLowerCase() : form,
+    ),
+  );
 }
 
 async function isRealManagedDirectory(directory: string): Promise<boolean> {

@@ -91,17 +91,38 @@ describe("Codex management commands without the Codex CLI", () => {
       output.mockClear();
 
       await createProgram().parseAsync(["node", "mcpget", "list", "codex"]);
-      expect(output.mock.calls.flat().join("\n")).toContain("sample\tcodex");
+      expect(output.mock.calls.flat().join("\n")).toContain(
+        "OpenAI Codex (codex)",
+      );
+      expect(output.mock.calls.flat().join("\n")).toContain("- sample");
       output.mockClear();
 
-      await createProgram().parseAsync(["node", "mcpget", "doctor", "codex"]);
+      await createProgram().parseAsync([
+        "node",
+        "mcpget",
+        "doctor",
+        "codex",
+      ]);
       expect(output.mock.calls.flat().join("\n")).toContain(
-        "configuration readable (1 MCP entries)",
+        "OpenAI Codex: configuration readable; 1 configured server.",
       );
-      expect(output.mock.calls.flat().join("\n")).toContain(
-        "Codex CLI for optional OAuth login: not found",
+      expect(output.mock.calls.flat().join("\n")).not.toContain(
+        "Optional Codex CLI",
       );
       expect(errors).not.toHaveBeenCalled();
+      output.mockClear();
+
+      await createProgram().parseAsync([
+        "node",
+        "mcpget",
+        "doctor",
+        "codex",
+        "--json",
+      ]);
+      const doctor = JSON.parse(output.mock.calls.flat().join("\n")) as {
+        partial: { diagnostics: Array<{ codexCliAvailable?: boolean }> };
+      };
+      expect(doctor.partial.diagnostics[0]?.codexCliAvailable).toBe(false);
       output.mockClear();
 
       await createProgram().parseAsync([

@@ -1,18 +1,285 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  link,
+  mkdtemp,
+  mkdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { Command } from "commander";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { registerManagementCommands } from "../../src/cli/commands/manage.js";
+import * as atomicConfig from "../../src/installers/atomic-config.js";
 import { JsonClientAdapter } from "../../src/installers/json-client-adapter.js";
 import { resolveCopilotConfigPath } from "../../src/installers/adapters.js";
 import { detectExistingServerMatches } from "../../src/installers/existing-server-detection.js";
 import { resolveCopilotScopeContext } from "../../src/installers/copilot-scopes.js";
 
+const prompt = vi.hoisted(() => ({ question: vi.fn() }));
+vi.mock("node:readline/promises", () => ({
+  createInterface: () => ({ question: prompt.question, close: vi.fn() }),
+}));
+
 const roots: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  prompt.question.mockReset();
+  process.exitCode = 0;
   await Promise.all(
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
   );
+});
+
+describe("shared Copilot removal", () => {
+  async function fixture() {
+    const root = await mkdtemp(path.join(tmpdir(), "mcpget-copilot-remove-"));
+    roots.push(root);
+    const configPath = path.join(root, ".copilot", "mcp-config.json");
+    await mkdir(path.dirname(configPath), { recursive: true });
+    const original = JSON.stringify({
+      mcpServers: {
+        sample: { command: "node", args: ["fixture.js"] },
+        other: { command: "node", args: ["keep.js"] },
+      },
+    });
+    await writeFile(configPath, original);
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("USERPROFILE", root);
+    vi.stubEnv("APPDATA", path.join(root, "roaming"));
+    vi.stubEnv("LOCALAPPDATA", path.join(root, "local"));
+    vi.stubEnv("XDG_CONFIG_HOME", path.join(root, ".config"));
+    vi.stubEnv("CODEX_HOME", path.join(root, ".codex"));
+    vi.stubEnv("MCPGET_DATA_DIR", path.join(root, "data"));
+    vi.stubEnv("MCPGET_COPILOT_CONFIG_PATH", configPath);
+    vi.stubEnv(
+      "MCPGET_CLAUDE_CONFIG_PATH",
+      path.join(root, "claude-config.json"),
+    );
+    vi.stubEnv(
+      "MCPGET_CLAUDE_CODE_CONFIG_PATH",
+      path.join(root, ".claude.json"),
+    );
+    return { root, configPath, original };
+  }
+
+  it("explains the shared effect and leaves the entry unchanged when declined", async () => {
+    const { configPath, original } = await fixture();
+    const stdin = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    const stdout = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+    Object.defineProperty(process.stdin, "isTTY", {
+      configurable: true,
+      value: true,
+    });
+    Object.defineProperty(process.stdout, "isTTY", {
+      configurable: true,
+      value: true,
+    });
+    try {
+      prompt.question.mockResolvedValue("n");
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const program = new Command();
+      registerManagementCommands(program);
+      await program.parseAsync([
+        "node",
+        "mcpget",
+        "remove",
+        "sample",
+        "copilot-vscode",
+        "--yes",
+      ]);
+      expect(prompt.question).toHaveBeenCalledWith(
+        expect.stringMatching(/GitHub Copilot in VS Code.*GitHub Copilot CLI/),
+      );
+      expect(process.exitCode).toBe(130);
+      expect(await readFile(configPath, "utf8")).toBe(original);
+    } finally {
+      if (stdin) Object.defineProperty(process.stdin, "isTTY", stdin);
+      else
+        delete (process.stdin as NodeJS.ReadStream & { isTTY?: boolean }).isTTY;
+      if (stdout) Object.defineProperty(process.stdout, "isTTY", stdout);
+      else
+        delete (process.stdout as NodeJS.WriteStream & { isTTY?: boolean })
+          .isTTY;
+    }
+  });
+
+  it("reports a configuration write failure without claiming removal", async () => {
+    const { configPath, original } = await fixture();
+    const output = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const stderr = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    const write = vi
+      .spyOn(atomicConfig, "writeJsonSafely")
+      .mockImplementationOnce(async () => {
+        expect(stderr).toHaveBeenCalledWith(
+          expect.stringMatching(
+            /GitHub Copilot in VS Code.*GitHub Copilot CLI/,
+          ),
+        );
+        throw new Error("EACCES fixture configuration write");
+      });
+    const program = new Command();
+    registerManagementCommands(program);
+    await program.parseAsync([
+      "node",
+      "mcpget",
+      "remove",
+      "sample",
+      "copilot-vscode",
+      "--yes",
+      "--confirm-shared",
+      "--json",
+    ]);
+    expect(write).toHaveBeenCalledOnce();
+    expect(JSON.parse(output.mock.calls[0]![0] as string)).toMatchObject({
+      ok: false,
+      error: { message: expect.stringContaining("EACCES") },
+    });
+    expect(process.exitCode).not.toBe(0);
+    expect(await readFile(configPath, "utf8")).toBe(original);
+  });
+
+  it("does not claim shared removal when another client still reports the entry", async () => {
+    const { configPath } = await fixture();
+    const output = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const verify = JsonClientAdapter.prototype.verifyRemoved;
+    vi.spyOn(JsonClientAdapter.prototype, "verifyRemoved").mockImplementation(
+      async function (this: JsonClientAdapter, name) {
+        return this.id === "copilot-cli" ? false : verify.call(this, name);
+      },
+    );
+    const program = new Command();
+    registerManagementCommands(program);
+    await program.parseAsync([
+      "node",
+      "mcpget",
+      "remove",
+      "sample",
+      "copilot-vscode",
+      "--yes",
+      "--confirm-shared",
+      "--json",
+    ]);
+    expect(JSON.parse(output.mock.calls[0]![0] as string)).toMatchObject({
+      ok: false,
+      error: { message: expect.stringContaining("still reports sample") },
+    });
+    expect(process.exitCode).not.toBe(0);
+    const written = JSON.parse(await readFile(configPath, "utf8")) as {
+      mcpServers: Record<string, unknown>;
+    };
+    expect(written.mcpServers).not.toHaveProperty("sample");
+    expect(written.mcpServers).toHaveProperty("other");
+  });
+
+  it("removes once after shared confirmation and leaves a separately linked client file untouched", async () => {
+    const { root, configPath, original } = await fixture();
+    const cursorPath = path.join(root, ".cursor", "mcp.json");
+    await mkdir(path.dirname(cursorPath), { recursive: true });
+    await link(configPath, cursorPath);
+    const stdin = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    const stdout = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+    Object.defineProperty(process.stdin, "isTTY", {
+      configurable: true,
+      value: true,
+    });
+    Object.defineProperty(process.stdout, "isTTY", {
+      configurable: true,
+      value: true,
+    });
+    try {
+      prompt.question.mockResolvedValue("y");
+      const output = vi
+        .spyOn(console, "log")
+        .mockImplementation(() => undefined);
+      const program = new Command();
+      registerManagementCommands(program);
+      await program.parseAsync([
+        "node",
+        "mcpget",
+        "remove",
+        "sample",
+        "copilot-vscode",
+        "--yes",
+      ]);
+      expect(prompt.question).toHaveBeenCalledOnce();
+      const written = JSON.parse(await readFile(configPath, "utf8")) as {
+        mcpServers: Record<string, unknown>;
+      };
+      expect(written.mcpServers).not.toHaveProperty("sample");
+      expect(written.mcpServers).toHaveProperty("other");
+      expect(await readFile(cursorPath, "utf8")).toBe(original);
+      expect(output.mock.calls.flat().join("\n")).toContain(
+        "GitHub Copilot CLI",
+      );
+      expect(output.mock.calls.flat().join("\n")).not.toContain("Cursor");
+      expect(process.exitCode ?? 0).toBe(0);
+    } finally {
+      if (stdin) Object.defineProperty(process.stdin, "isTTY", stdin);
+      else
+        delete (process.stdin as NodeJS.ReadStream & { isTTY?: boolean }).isTTY;
+      if (stdout) Object.defineProperty(process.stdout, "isTTY", stdout);
+      else
+        delete (process.stdout as NodeJS.WriteStream & { isTTY?: boolean })
+          .isTTY;
+    }
+  });
+
+  it("does not remove an entry changed while awaiting shared confirmation", async () => {
+    const { configPath } = await fixture();
+    const stdin = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    const stdout = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+    Object.defineProperty(process.stdin, "isTTY", {
+      configurable: true,
+      value: true,
+    });
+    Object.defineProperty(process.stdout, "isTTY", {
+      configurable: true,
+      value: true,
+    });
+    const changed = JSON.stringify({
+      mcpServers: { sample: { command: "node", args: ["changed.js"] } },
+    });
+    try {
+      prompt.question.mockImplementation(async () => {
+        await writeFile(configPath, changed);
+        return "y";
+      });
+      const error = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => undefined);
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const program = new Command();
+      registerManagementCommands(program);
+      await program.parseAsync([
+        "node",
+        "mcpget",
+        "remove",
+        "sample",
+        "copilot-vscode",
+        "--yes",
+      ]);
+      expect(error.mock.calls.flat().join("\n")).toContain(
+        "configuration changed",
+      );
+      expect(process.exitCode).not.toBe(0);
+      expect(await readFile(configPath, "utf8")).toBe(changed);
+    } finally {
+      if (stdin) Object.defineProperty(process.stdin, "isTTY", stdin);
+      else
+        delete (process.stdin as NodeJS.ReadStream & { isTTY?: boolean }).isTTY;
+      if (stdout) Object.defineProperty(process.stdout, "isTTY", stdout);
+      else
+        delete (process.stdout as NodeJS.WriteStream & { isTTY?: boolean })
+          .isTTY;
+    }
+  });
 });
 
 describe("Copilot user configuration", () => {

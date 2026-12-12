@@ -340,6 +340,7 @@ describe("partial discovery during installation", () => {
         "install",
         "notion.com",
         client,
+        ...(client === "codex" ? ["--scope", "user"] : []),
         "--json",
       ]);
 
@@ -377,6 +378,186 @@ describe("partial discovery during installation", () => {
 });
 
 describe("install duplicate candidate selection", () => {
+  it("rejects an incompatible explicit source before candidate selection", async () => {
+    const stdinDescriptor = Object.getOwnPropertyDescriptor(
+      process.stdin,
+      "isTTY",
+    );
+    const stdoutDescriptor = Object.getOwnPropertyDescriptor(
+      process.stdout,
+      "isTTY",
+    );
+    Object.defineProperty(process.stdin, "isTTY", {
+      configurable: true,
+      value: true,
+    });
+    Object.defineProperty(process.stdout, "isTTY", {
+      configurable: true,
+      value: true,
+    });
+    const program = new Command();
+    const output = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const candidateSelector = vi.fn(async () => "unused");
+    const blenderLens = candidate("io.github.pzalutski-pixel/blenderlens", {
+      title: "BlenderLens",
+      operational: {
+        deploymentModels: ["Local package"],
+        transports: ["stdio"],
+        packages: [
+          { registryType: "npm", identifier: "blenderlens-mcp" },
+          { registryType: "pypi", identifier: "blenderlens-mcp" },
+        ],
+        remoteEndpoints: [],
+        configurationInputs: [],
+        authentication: "Unknown",
+        clientCompatibility: "Unknown",
+        setupComplexity: "Unknown",
+      },
+    });
+    const githubCandidates = [
+      blenderLens,
+      ...Array.from({ length: 6 }, (_, index) =>
+        candidate(`io.github.vendor/blenderlens-${index}`, {
+          title: `BlenderLens candidate ${index + 1}`,
+          operational: blenderLens.operational,
+        }),
+      ),
+    ];
+    registerInstallCommand(
+      program,
+      {
+        async searchByName() {
+          return githubCandidates;
+        },
+      },
+      candidateSelector,
+    );
+
+    try {
+      await program.parseAsync([
+        "node",
+        "mcpget",
+        "install",
+        "blender",
+        "claude",
+        "--source",
+        "github",
+        "--json",
+      ]);
+
+      expect(candidateSelector).not.toHaveBeenCalled();
+      expect(JSON.parse(output.mock.calls[0]?.[0] as string)).toMatchObject({
+        ok: false,
+        error: {
+          code: "UNSUPPORTED_OPERATION",
+          message: expect.stringContaining(
+            'No matching candidate supports installation source "github"',
+          ),
+        },
+      });
+      expect(output.mock.calls[0]?.[0]).toContain("npm:blenderlens-mcp");
+      expect(output.mock.calls[0]?.[0]).toContain("pypi:blenderlens-mcp");
+    } finally {
+      if (stdinDescriptor)
+        Object.defineProperty(process.stdin, "isTTY", stdinDescriptor);
+      else Reflect.deleteProperty(process.stdin, "isTTY");
+      if (stdoutDescriptor)
+        Object.defineProperty(process.stdout, "isTTY", stdoutDescriptor);
+      else Reflect.deleteProperty(process.stdout, "isTTY");
+      output.mockRestore();
+    }
+  });
+
+  it("filters incompatible candidates for an explicit installation source", async () => {
+    const stdinDescriptor = Object.getOwnPropertyDescriptor(
+      process.stdin,
+      "isTTY",
+    );
+    const stdoutDescriptor = Object.getOwnPropertyDescriptor(
+      process.stdout,
+      "isTTY",
+    );
+    Object.defineProperty(process.stdin, "isTTY", {
+      configurable: true,
+      value: true,
+    });
+    Object.defineProperty(process.stdout, "isTTY", {
+      configurable: true,
+      value: true,
+    });
+    const program = new Command();
+    const output = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const candidateSelector = vi.fn(
+      async (_question: string, choices: string[]) => choices[0]!,
+    );
+    const remoteCandidates = [
+      candidate("io.github.vendor/blender-remote-one", {
+        title: "Blender remote one",
+        description: "Blender MCP server with remote tools.",
+      }),
+      candidate("io.github.vendor/blender-npm", {
+        title: "Blender npm server",
+        description: "Blender MCP server distributed through npm.",
+        operational: {
+          deploymentModels: ["Local package"],
+          transports: ["stdio"],
+          packages: [{ registryType: "npm", identifier: "blender-mcp" }],
+          remoteEndpoints: [],
+          configurationInputs: [],
+          authentication: "Unknown",
+          clientCompatibility: "Unknown",
+          setupComplexity: "Unknown",
+        },
+      }),
+      candidate("io.github.vendor/blender-remote-two", {
+        title: "Blender remote two",
+        description: "Blender MCP server with remote tools.",
+      }),
+    ];
+    registerInstallCommand(
+      program,
+      { async searchByName() { return remoteCandidates; } },
+      candidateSelector,
+    );
+
+    try {
+      await program.parseAsync([
+        "node",
+        "mcpget",
+        "install",
+        "blender",
+        "claude",
+        "--source",
+        "remote",
+        "--json",
+      ]);
+
+      expect(candidateSelector).toHaveBeenCalledOnce();
+      expect(candidateSelector.mock.calls[0]?.[1]).toEqual([
+        "io.github.vendor/blender-remote-one — Blender remote one",
+        "io.github.vendor/blender-remote-two — Blender remote two",
+      ]);
+      expect(candidateSelector.mock.calls[0]?.[1]).not.toContain(
+        "io.github.vendor/blender-npm — Blender npm server",
+      );
+      const payload = JSON.parse(output.mock.calls[0]?.[0] as string) as {
+        error: { message: string };
+      };
+      expect(payload.error.message).toContain(
+        "Claude remote MCP connectors are managed in Claude settings",
+      );
+      expect(payload.error.message).not.toContain('Unsupported source "remote"');
+    } finally {
+      if (stdinDescriptor)
+        Object.defineProperty(process.stdin, "isTTY", stdinDescriptor);
+      else Reflect.deleteProperty(process.stdin, "isTTY");
+      if (stdoutDescriptor)
+        Object.defineProperty(process.stdout, "isTTY", stdoutDescriptor);
+      else Reflect.deleteProperty(process.stdout, "isTTY");
+      output.mockRestore();
+    }
+  });
+
   function evaluations(candidates: ServerCandidate[]) {
     return evaluateCandidates(
       resolveServiceIdentity("thunderbit.com"),
@@ -485,6 +666,8 @@ describe("install duplicate candidate selection", () => {
       "install",
       "thunderbit.com",
       "codex",
+      "--scope",
+      "user",
       "--json",
     ]);
 

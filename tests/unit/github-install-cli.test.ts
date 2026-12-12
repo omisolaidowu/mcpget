@@ -13,7 +13,10 @@ import { Command } from "commander";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GitHubInspectionReport } from "../../src/discovery/github/repository-inspection.js";
 import { PyPiReleaseError } from "../../src/discovery/pypi-release.js";
-import type { InstallationRecord } from "../../src/models/installation.js";
+import {
+  createInstallationRecord,
+  type InstallationRecord,
+} from "../../src/models/installation.js";
 
 const mocks = vi.hoisted(() => ({
   install: vi.fn(),
@@ -296,6 +299,70 @@ describe("GitHub installation CLI", () => {
     expect(mocks.install).not.toHaveBeenCalled();
   });
 
+  it("does not report a configured PyPI package as the selected GitHub source", async () => {
+    const f = await fixture();
+    try {
+      const { inspected, wheel } = publishedFixture();
+      const pypiPlan = planGitHubInstallation(
+        inspected,
+        undefined,
+        wheel,
+      ).package!;
+      const pypiPath = managedGitHubInstallPath(pypiPlan);
+      const executable = path.join(pypiPath, "venv", "Scripts", "server.exe");
+      const config = `${f.original}\n[mcp_servers.server]\ncommand = ${JSON.stringify(executable)}\n`;
+      await writeFile(f.config, config);
+      mocks.records.push(
+        createInstallationRecord({
+          id: "mcpget:repository:github.com/acme/server",
+          serverIdentifier: "mcpget:repository:github.com/acme/server",
+          displayName: "server",
+          client: "codex",
+          source: "PyPI server==1.2.3",
+          strategy: "managed",
+          installationPath: pypiPath,
+          packageIdentifier: "server",
+          configName: "server",
+          configPath: f.config,
+          configScope: "user",
+        }),
+      );
+      const output = vi
+        .spyOn(console, "log")
+        .mockImplementation(() => undefined);
+      const program = new Command();
+      registerInstallCommand(
+        program,
+        undefined,
+        undefined,
+        async () => inspected,
+        async () => wheel,
+      );
+      await program.parseAsync([
+        "node",
+        "mcpget",
+        "install",
+        "github:acme/server",
+        "codex",
+        "--github-source",
+        "github",
+        "--allow-repository-build",
+        "--yes",
+        "--json",
+      ]);
+      expect(JSON.parse(output.mock.calls[0]![0] as string)).toMatchObject({
+        ok: false,
+        error: {
+          code: "INVALID_INPUT",
+          message: expect.stringContaining("registration name"),
+        },
+      });
+      expect(mocks.install).not.toHaveBeenCalled();
+      expect(await readFile(f.config, "utf8")).toBe(config);
+    } finally {
+      await rm(f.root, { recursive: true, force: true });
+    }
+  });
   it("previews a supported upstream operation without executing it", async () => {
     const { inspected, wheel } = publishedFixture();
     inspected.installationMethods = discoverGitHubInstallationMethods(

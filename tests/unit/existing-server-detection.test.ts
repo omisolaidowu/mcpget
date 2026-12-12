@@ -102,6 +102,54 @@ describe("existing MCP registration identity classification", () => {
     ]);
   });
 
+  it("does not treat a PyPI installation as the selected GitHub source", () => {
+    const configPath = path.resolve("fixture-config.toml");
+    const pypi = path.resolve("fixture-packages", "pypi");
+    const github = path.resolve("fixture-packages", "github");
+    const existing = registration("sample", configPath, {
+      command: path.join(pypi, "server.exe"),
+      args: [],
+    });
+    const state = record({
+      id: "github:sample",
+      configName: "sample",
+      configPath,
+      installationPath: pypi,
+      packageIdentifier: "sample",
+    });
+    const proposed = {
+      name: "sample",
+      command: path.join(github, "server.exe"),
+      args: [],
+    };
+
+    expect(
+      detectExistingServerMatches(
+        "github:sample",
+        proposed,
+        "sample",
+        [existing],
+        [state],
+        github,
+      ),
+    ).toMatchObject([
+      {
+        classification: "name_conflict",
+        reason: expect.stringContaining("different or unverified"),
+      },
+    ]);
+    expect(
+      detectExistingServerMatches(
+        "github:sample",
+        { ...proposed, command: path.join(pypi, "server.exe") },
+        "sample",
+        [existing],
+        [state],
+        pypi,
+      ),
+    ).toMatchObject([{ classification: "confirmed_duplicate" }]);
+  });
+
   it("keeps a different Registry ID with a matching launch as a possible match", () => {
     const configPath = "C:\\codex\\config.toml";
     const matches = detectExistingServerMatches(

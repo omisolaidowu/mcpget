@@ -1,4 +1,7 @@
 import type { Command } from "commander";
+import type { InstallationRecord } from "../../models/installation.js";
+import { lstat, realpath } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import type { Writable } from "node:stream";
 import path from "node:path";
 import {
@@ -20,7 +23,10 @@ import {
   safeTerminalText,
   successResponse,
 } from "../output.js";
-import { releaseManagedAssociation } from "../../installers/managed-npm.js";
+import {
+  releaseManagedAssociation,
+  type ManagedPackageInspection,
+} from "../../installers/managed-npm.js";
 import { withFileLock } from "../../installers/file-lock.js";
 import { OperationJournal } from "../../installers/operation-journal.js";
 import {
@@ -31,6 +37,7 @@ import {
   archiveOrphanedConfigBackup,
   inspectRecoveryState,
   recoverPendingOperations,
+  type RecoveryFinding,
 } from "../../installers/recovery.js";
 import { redactEndpointCredentials } from "../../security/remote-endpoint.js";
 import {
@@ -43,6 +50,12 @@ import { ClaudeCodeAdapter } from "../../installers/claude-code-adapter.js";
 import { resolveClaudeCodeScopeContext } from "../../installers/claude-code-scopes.js";
 import { JsonClientAdapter } from "../../installers/json-client-adapter.js";
 import { resolveCopilotScopeContext } from "../../installers/copilot-scopes.js";
+import {
+  formatManagementDoctor,
+  formatManagementList,
+  type DoctorDiagnostic,
+  type ManagementEntry,
+} from "../management-output.js";
 
 export function registerManagementCommands(program: Command): void {
   const clients = program
@@ -112,6 +125,7 @@ export function registerManagementCommands(program: Command): void {
     .command("list [client]")
     .description("List MCP servers configured for supported clients")
     .option("--json", "print stable JSON output")
+    .option("--verbose", "show paths and installation identities")
     .option(
       "--scope <scope>",
       "filter Codex configuration scope: user or project",
@@ -121,6 +135,7 @@ export function registerManagementCommands(program: Command): void {
   list.action(async (clientId?: string) => {
     const options = list.opts() as {
       json?: boolean;
+      verbose?: boolean;
       scope?: string;
       config?: string;
       codexProfile?: string;
@@ -134,8 +149,15 @@ export function registerManagementCommands(program: Command): void {
         !options.config
           ? await codexScopeDisclosure(options.codexProfile)
           : undefined;
-      const records = await new InstallationStateStore().all().catch(() => []);
+      let records: InstallationRecord[];
+      try {
+        records = await new InstallationStateStore().all();
+      } catch (error) {
+        if (!json) throw error;
+        records = [];
+      }
       let count = 0;
+      const humanEntries: ManagementEntry[] = [];
       const servers: Array<{
         name: string;
         client: string;
@@ -155,14 +177,14 @@ export function registerManagementCommands(program: Command): void {
               item.configPath === adapter.configPath() &&
               item.configName === name,
           );
+          const approval =
+            adapter.id === "claude-code" && adapter.configScope() === "project"
+              ? await adapter.projectApprovalStatus?.(name)
+              : undefined;
           const status =
-            adapter.id === "claude-code" &&
-            adapter.configScope() === "project" &&
-            (await adapter.projectApprovalStatus?.(name)) === "pending"
+            approval === "pending"
               ? "Project-scoped configuration pending Claude Code approval"
-              : adapter.id === "claude-code" &&
-                  adapter.configScope() === "project" &&
-                  (await adapter.projectApprovalStatus?.(name)) === "disabled"
+              : approval === "disabled"
                 ? "Project-scoped configuration disabled by Claude Code"
                 : record?.states.connection_verified.status === "completed"
                   ? "MCP protocol initialized by MCPGet; client runtime not verified"
@@ -187,10 +209,30 @@ export function registerManagementCommands(program: Command): void {
             scope: adapter.configScope(),
             configPath: safeTerminalText(adapter.configPath(), 500),
           });
-          if (!json)
-            console.log(
-              `${safeTerminalText(name)}\t${adapter.id}\t${adapter.configScope()}\t${status}\t${configuration}\t${safeTerminalText(adapter.configPath(), 300)}`,
-            );
+          if (!json) {
+            const humanRecord = humanInstallationRecord(records, adapter, name);
+            const resolvedExecutable =
+              value.command && options.verbose
+                ? await resolveExecutable(value.command)
+                : undefined;
+            humanEntries.push({
+              name,
+              client: adapter.id,
+              displayName: adapter.displayName,
+              scope: adapter.configScope(),
+              configPath: adapter.configPath(),
+              ...(value.command ? { executable: value.command } : {}),
+              ...(resolvedExecutable ? { resolvedExecutable } : {}),
+              ...(value.url
+                ? { endpoint: redactEndpointCredentials(value.url) }
+                : {}),
+              ...(humanRecord ? { record: humanRecord } : {}),
+              ...(humanRecord
+                ? { recordMatches: recordMatchesEntry(humanRecord, value) }
+                : {}),
+              ...(approval ? { approval } : {}),
+            });
+          }
         }
       }
       if (json)
@@ -201,17 +243,13 @@ export function registerManagementCommands(program: Command): void {
             ...(codexScopes ? { codexScopes } : {}),
           }),
         );
-      else {
-        if (codexScopes)
-          console.log(
-            `Codex scopes inspected: ${codexScopes.inspected.map((item) => `${item.scope} (${safeTerminalText(item.configPath, 300)})`).join(", ") || "none"}`,
-          );
-        for (const warning of codexScopes?.notInspected ?? [])
-          console.log(
-            `Codex scope not inspected: ${safeTerminalText(warning)}`,
-          );
-        if (!count) console.log("No configured MCP servers found.");
-      }
+      else
+        for (const line of formatManagementList(humanEntries, {
+          width: Math.max(20, process.stdout.columns ?? 80),
+          verbose: options.verbose === true,
+          codexNotInspected: codexScopes?.notInspected ?? [],
+        }))
+          console.log(line);
     } catch (error) {
       const message =
         error instanceof Error
@@ -232,6 +270,10 @@ export function registerManagementCommands(program: Command): void {
     .description("Remove an MCP server entry from one client")
     .option("--json", "print the operation result as JSON")
     .option("--yes", "explicitly approve the removal")
+    .option(
+      "--confirm-shared",
+      "approve removing the entry from every client sharing its configuration",
+    )
     .option("--scope <scope>", "Codex configuration scope: user or project")
     .option("--config <path>", "target one exact Codex config.toml")
     .option("--codex-profile <profile>", "include a named Codex profile");
@@ -239,6 +281,7 @@ export function registerManagementCommands(program: Command): void {
     const options = remove.opts() as {
       json?: boolean;
       yes?: boolean;
+      confirmShared?: boolean;
       scope?: string;
       config?: string;
       codexProfile?: string;
@@ -480,16 +523,40 @@ export function registerManagementCommands(program: Command): void {
           return;
         }
       }
-      if (!options.yes) {
+      const selectedEntry = (await adapter.read())[configName];
+      if (!selectedEntry)
+        throw new CliError(
+          "INVALID_INPUT",
+          `No server named ${name} is configured for ${adapter.displayName}.`,
+        );
+      const sharedClients = await sharedConfigurationClients(
+        adapter,
+        configName,
+        options.codexProfile,
+      );
+      const affectedClients = [adapter, ...sharedClients];
+      const affectedNames = affectedClients.map((item) => item.displayName);
+      if (sharedClients.length && options.confirmShared) {
+        const disclosure = `Shared configuration: removal affects ${affectedNames.join(" and ")}.`;
+        if (json && options.yes) process.stderr.write(`${disclosure}\n`);
+        else if (!json) console.log(disclosure);
+      }
+      const needsSharedConfirmation =
+        sharedClients.length > 0 && !options.confirmShared;
+      if (needsSharedConfirmation || !options.yes) {
         if (!process.stdin.isTTY || !process.stdout.isTTY) {
           throw new CliError(
             "MISSING_REQUIRED_INPUT",
-            "Non-interactive removal requires explicit --yes approval.",
+            needsSharedConfirmation
+              ? `The configuration is shared by ${affectedNames.join(" and ")}. Non-interactive removal requires --yes and --confirm-shared.`
+              : "Non-interactive removal requires explicit --yes approval.",
           );
         }
         if (
           !(await confirm(
-            "Remove this configuration entry? [y/N] ",
+            sharedClients.length
+              ? `This configuration is shared by ${affectedNames.join(" and ")}. Remove the entry from all of them? [y/N] `
+              : "Remove this configuration entry? [y/N] ",
             json ? process.stderr : process.stdout,
           ))
         ) {
@@ -512,21 +579,71 @@ export function registerManagementCommands(program: Command): void {
       await withFileLock(adapter.configPath(), async () => {
         const latestServers = await adapter.read();
         const latestRecords = await store.all();
-        const latestRecord = latestRecords.find(
-          (item) =>
-            item.client === adapter.id &&
-            item.configPath === adapter.configPath() &&
-            (item.id === name ||
-              item.serverIdentifier === name ||
-              item.configName === name),
+        const latestConfigName = configName;
+        const latestSharedClients = await sharedConfigurationClients(
+          adapter,
+          latestConfigName,
+          options.codexProfile,
         );
-        const latestConfigName = latestRecord?.configName ?? name;
+        if (
+          latestSharedClients.some(
+            (item) => !sharedClients.some((prior) => prior.id === item.id),
+          )
+        )
+          throw new Error(
+            "The clients sharing this configuration changed; retry removal to review them.",
+          );
+        const affectedClientIds = [
+          adapter.id,
+          ...latestSharedClients.map((item) => item.id),
+        ];
+        const targetPath = await configurationEntryPath(adapter.configPath());
+        if (!targetPath)
+          throw new Error("The selected configuration directory is missing.");
+        const matchingRecords: typeof latestRecords = [];
+        for (const item of latestRecords) {
+          if (
+            !affectedClientIds.includes(item.client) ||
+            item.configName !== latestConfigName
+          )
+            continue;
+          const recordPath = await configurationEntryPath(item.configPath);
+          if (recordPath && sameConfigurationPath(recordPath, targetPath))
+            matchingRecords.push(item);
+        }
+        const latestRecord =
+          matchingRecords.find((item) => item.client === adapter.id) ??
+          matchingRecords[0];
+        if (
+          latestRecord &&
+          matchingRecords.some(
+            (item) =>
+              item.configName !== latestConfigName ||
+              item.serverIdentifier !== latestRecord.serverIdentifier ||
+              (item.installationPath === undefined) !==
+                (latestRecord.installationPath === undefined) ||
+              (item.installationPath !== undefined &&
+                latestRecord.installationPath !== undefined &&
+                !sameConfigurationPath(
+                  item.installationPath,
+                  latestRecord.installationPath,
+                )) ||
+              item.strategy !== latestRecord.strategy,
+          )
+        )
+          throw new Error(
+            "Conflicting installation records share this configuration entry; inspect them before removal.",
+          );
         if (!(latestConfigName in latestServers)) {
           throw new CliError(
             "INVALID_INPUT",
             `No server named ${name} is configured for ${adapter.displayName}.`,
           );
         }
+        if (!isDeepStrictEqual(latestServers[latestConfigName], selectedEntry))
+          throw new Error(
+            "The selected server configuration changed; retry removal to review it.",
+          );
         await ensureConfigBackupLifecycle(
           adapter.configPath(),
           adapter.id,
@@ -551,6 +668,9 @@ export function registerManagementCommands(program: Command): void {
         const operation = await journal.begin({
           kind: "remove",
           client: adapter.id,
+          ...(latestSharedClients.length
+            ? { affectedClients: affectedClientIds }
+            : {}),
           configPath: adapter.configPath(),
           configScope: adapter.configScope(),
           ...(latestRecord?.projectRoot
@@ -579,24 +699,38 @@ export function registerManagementCommands(program: Command): void {
         }
         let packageRemoved = false;
         let packageKept = false;
+        let packageMessage: string | undefined;
         if (!(await adapter.verifyRemoved(latestConfigName)))
           throw new Error(
             `${adapter.displayName} still reports ${latestConfigName} after the removal command.`,
           );
+        for (const sharedClient of latestSharedClients)
+          if (!(await sharedClient.verifyRemoved(latestConfigName)))
+            throw new Error(
+              `${adapter.displayName} was updated, but ${sharedClient.displayName} still reports ${latestConfigName}; package cleanup was not attempted.`,
+            );
         await journal.advance(operation.id, "configuration_written");
-        if (latestRecord)
-          await store.delete(latestRecord.id, adapter.id, adapter.configPath());
-        await journal.advance(operation.id, "state_updated");
         if (
           latestRecord?.strategy === "managed" &&
           latestRecord.installationPath
         ) {
+          for (const matchedRecord of matchingRecords) {
+            matchedRecord.states.configured = {
+              status: "not_applicable",
+              detail:
+                "The client entry was removed; managed package cleanup is pending.",
+              at: new Date().toISOString(),
+            };
+            matchedRecord.lastError =
+              "The client entry was removed; managed package cleanup is pending.";
+            await store.put(matchedRecord);
+          }
           let removedFiles: boolean;
           try {
             removedFiles = await releaseManagedAssociation(
               latestRecord.installationPath,
               latestRecord.serverIdentifier,
-              adapter.id,
+              affectedClientIds,
               latestConfigName,
             );
           } catch (error) {
@@ -605,19 +739,33 @@ export function registerManagementCommands(program: Command): void {
                 ? error.message
                 : "Managed package cleanup could not be completed.";
             throw new Error(
-              `The client configuration entry was removed, but managed package cleanup failed: ${detail}`,
+              `The client configuration entry was removed, but managed package cleanup is pending: ${detail} Stop the server and run mcpget recover to retry.`,
             );
           }
           packageRemoved = removedFiles;
-          packageKept = !removedFiles;
+          if (!removedFiles) {
+            try {
+              await lstat(latestRecord.installationPath);
+              packageKept = true;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+                throw error;
+            }
+          }
           await journal.advance(operation.id, "metadata_updated");
-          if (!json)
-            console.log(
-              removedFiles
-                ? "Removed the unused MCPGet-managed package."
-                : "Kept the managed package because another client/server still references it.",
-            );
+          packageMessage = removedFiles
+            ? "Removed the unused MCPGet-managed package."
+            : packageKept
+              ? "Managed package retained because other references remain recorded or detected."
+              : "The managed package was already absent.";
         }
+        for (const matchedRecord of matchingRecords)
+          await store.delete(
+            matchedRecord.id,
+            matchedRecord.client,
+            matchedRecord.configPath,
+          );
+        await journal.advance(operation.id, "state_updated");
         await journal.complete(operation.id);
         if (json) {
           printJson(
@@ -627,6 +775,9 @@ export function registerManagementCommands(program: Command): void {
               scope: adapter.configScope(),
               configPath: safeTerminalText(adapter.configPath(), 500),
               removed: true,
+              ...(latestSharedClients.length
+                ? { affectedClients: affectedClientIds }
+                : {}),
               ...(latestRecord?.strategy === "managed"
                 ? { packageRemoved, packageKept }
                 : { packageRemoved: false }),
@@ -636,6 +787,28 @@ export function registerManagementCommands(program: Command): void {
           console.log(
             `Removed ${safeTerminalText(latestConfigName)} from ${adapter.displayName}. Target: ${adapter.configScope()} scope at ${safeTerminalText(adapter.configPath(), 300)}.`,
           );
+          if (latestSharedClients.length)
+            console.log(
+              `Also removed from shared configuration for: ${latestSharedClients.map((item) => item.displayName).join(", ")}.`,
+            );
+          if (packageKept && latestRecord?.installationPath) {
+            const references = await remainingPackageReferences(
+              latestRecord.installationPath,
+            );
+            if (references.items.length) {
+              console.log(
+                "Package retained because it is still referenced by:",
+              );
+              for (const reference of references.items)
+                console.log(
+                  `- ${reference.displayName} (${reference.scope} scope): ${safeTerminalText(reference.name)}`,
+                );
+            } else if (packageMessage) console.log(packageMessage);
+            for (const error of references.errors)
+              console.log(
+                `WARNING: Could not inspect a client for package references: ${safeTerminalText(error)}`,
+              );
+          } else if (packageMessage) console.log(packageMessage);
         }
       });
     } catch (error) {
@@ -697,26 +870,32 @@ export function registerManagementCommands(program: Command): void {
         diagnostics.push(
           await diagnose(
             adapter,
-            json,
+            true,
             allowMissingCodexScopes && adapter.id === "codex",
           ),
         );
-      const recovery = await inspectRecoveryState({ adapters });
+      let managedPackages: ManagedPackageInspection[] = [];
+      let stateRecords: InstallationRecord[] | undefined;
+      let recordFindings = new Map<RecoveryFinding, InstallationRecord>();
+      const recovery = await inspectRecoveryState({
+        adapters,
+        ...(!json
+          ? {
+              onInspectionSnapshot: (snapshot: {
+                records: InstallationRecord[] | undefined;
+                managedPackages: ManagedPackageInspection[];
+                recordFindings: Map<RecoveryFinding, InstallationRecord>;
+              }) => {
+                stateRecords = snapshot.records;
+                managedPackages = snapshot.managedPackages;
+                recordFindings = snapshot.recordFindings;
+              },
+            }
+          : {}),
+      });
       const recoveryWarnings = recovery
         .filter((finding) => finding.kind !== "installation_state")
         .map((finding) => finding.detail);
-      if (!json)
-        for (const finding of recovery)
-          console.log(
-            finding.kind === "installation_state"
-              ? `Installation state: ${finding.status} (${finding.client}: ${safeTerminalText(finding.server ?? "unknown")})`
-              : `Recovery finding: ${finding.kind}: ${safeTerminalText(finding.detail)}`,
-          );
-      if (!json)
-        for (const warning of codexScopes?.notInspected ?? [])
-          console.log(
-            `Codex scope not inspected: ${safeTerminalText(warning)}`,
-          );
       const failures = diagnostics.filter((item) => !item.ok);
       if (json) {
         if (failures.length) {
@@ -747,8 +926,96 @@ export function registerManagementCommands(program: Command): void {
             ),
           );
         }
-      } else if (failures.length) {
-        process.exitCode = EXIT_CODES.operationalFailure;
+      } else {
+        const recordsAvailable = stateRecords !== undefined;
+        const records = stateRecords ?? [];
+        const humanEntries: ManagementEntry[] = [];
+        for (let index = 0; index < adapters.length; index++) {
+          const adapter = adapters[index]!;
+          const diagnostic = diagnostics[index]!;
+          if (!diagnostic.entries.length) continue;
+          const servers = await readManagementServers(
+            adapter,
+            allowMissingCodexScopes && adapter.id === "codex",
+          );
+          for (const [name, server] of Object.entries(servers)) {
+            const record = humanInstallationRecord(records, adapter, name);
+            const approval =
+              adapter.id === "claude-code" &&
+              adapter.configScope() === "project"
+                ? await adapter.projectApprovalStatus?.(name)
+                : undefined;
+            humanEntries.push({
+              name,
+              client: adapter.id,
+              displayName: adapter.displayName,
+              scope: adapter.configScope(),
+              configPath: adapter.configPath(),
+              ...(server.command ? { executable: server.command } : {}),
+              ...(server.url
+                ? { endpoint: redactEndpointCredentials(server.url) }
+                : {}),
+              ...(record ? { record } : {}),
+              ...(record
+                ? { recordMatches: recordMatchesEntry(record, server) }
+                : {}),
+              ...(approval ? { approval } : {}),
+            });
+          }
+        }
+        const managedPaths = new Map<string, string>();
+        for (const record of records) {
+          if (record.strategy !== "managed" || !record.installationPath)
+            continue;
+          const resolved = path.resolve(record.installationPath);
+          const key =
+            process.platform === "win32" ? resolved.toLowerCase() : resolved;
+          managedPaths.set(key, resolved);
+        }
+        for (const installationPath of managedPaths.values()) {
+          try {
+            const stat = await lstat(installationPath);
+            if (!stat.isDirectory() || stat.isSymbolicLink())
+              recovery.push({
+                kind: "invalid_managed_directory",
+                status: "failed",
+                detail:
+                  "The recorded installation path is not a real directory.",
+                path: installationPath,
+              });
+          } catch (error) {
+            const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
+            recovery.push({
+              kind: missing
+                ? "missing_managed_directory"
+                : "managed_directory_unavailable",
+              status: missing ? "failed" : "incomplete",
+              detail: missing
+                ? "The recorded managed installation directory does not exist."
+                : error instanceof Error
+                  ? error.message
+                  : "The managed installation directory could not be inspected.",
+              path: installationPath,
+            });
+          }
+        }
+        for (const line of formatManagementDoctor(
+          diagnostics,
+          humanEntries,
+          recovery,
+          {
+            width: Math.max(20, process.stdout.columns ?? 80),
+            recordsAvailable,
+            managedCount: managedPaths.size,
+            codexNotInspected: codexScopes?.notInspected ?? [],
+            records,
+            managedPackages,
+            recordFindings,
+            ...(clientId ? { requestedClient: clientId.toLowerCase() } : {}),
+          },
+        ))
+          console.log(line);
+        if (failures.length) process.exitCode = EXIT_CODES.operationalFailure;
       }
     } catch (error) {
       const message =
@@ -972,22 +1239,7 @@ async function diagnose(
   adapter: ClientAdapter,
   json = false,
   allowMissingCodexScope = false,
-): Promise<{
-  id: string;
-  displayName: string;
-  ok: boolean;
-  message?: string;
-  configScope: string;
-  configPath: string;
-  configPresent?: boolean;
-  entryCount: number;
-  entries: Array<{
-    name: string;
-    status: string;
-    runtimeExecutable?: string;
-  }>;
-  codexCliAvailable?: boolean;
-}> {
+): Promise<DoctorDiagnostic> {
   let configPresent: boolean | undefined;
   try {
     configPresent = await adapter.detect();
@@ -1101,6 +1353,154 @@ async function readManagementServers(
       /(?:user|project)-scope configuration is missing/i.test(error.message)
     )
       return {};
+    throw error;
+  }
+}
+
+async function remainingPackageReferences(directory: string): Promise<{
+  items: Array<{ displayName: string; scope: string; name: string }>;
+  errors: string[];
+}> {
+  const items: Array<{ displayName: string; scope: string; name: string }> = [];
+  const errors: string[] = [];
+  let adapters: ClientAdapter[];
+  try {
+    adapters = await getClientAdaptersForContext();
+  } catch (error) {
+    return {
+      items,
+      errors: [
+        error instanceof Error ? error.message : "Client discovery failed.",
+      ],
+    };
+  }
+  for (const adapter of adapters) {
+    try {
+      const entries = await readManagementServers(adapter, true);
+      for (const [name, entry] of Object.entries(entries)) {
+        if (configuredEntryReferencesPath(entry, directory))
+          items.push({
+            displayName: adapter.displayName,
+            scope: adapter.configScope(),
+            name,
+          });
+      }
+    } catch (error) {
+      errors.push(
+        `${adapter.displayName}: ${error instanceof Error ? error.message : "Configuration could not be read."}`,
+      );
+    }
+  }
+  return { items, errors };
+}
+
+function configuredEntryReferencesPath(
+  entry: ServerConfiguration,
+  directory: string,
+): boolean {
+  const root = path.resolve(directory);
+  const comparisonRoot =
+    process.platform === "win32" ? root.toLowerCase() : root;
+  return [entry.command, ...(entry.args ?? [])].some((value) => {
+    if (!value || !path.isAbsolute(value)) return false;
+    const resolved = path.resolve(value);
+    const candidate =
+      process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    return (
+      candidate === comparisonRoot ||
+      candidate.startsWith(`${comparisonRoot}${path.sep}`)
+    );
+  });
+}
+
+function recordMatchesEntry(
+  record: InstallationRecord,
+  entry: ServerConfiguration,
+): boolean {
+  if (record.installationPath)
+    return configuredEntryReferencesPath(entry, record.installationPath);
+  if (record.remoteEndpoint && entry.url)
+    return record.remoteEndpoint === entry.url;
+  if (record.strategy === "ephemeral" && record.packageIdentifier) {
+    const command = path.basename(entry.command ?? "").toLowerCase();
+    return (
+      ["npx", "npx.cmd", "uvx", "uvx.exe"].includes(command) &&
+      (entry.args ?? []).some(
+        (argument) =>
+          argument === record.packageIdentifier ||
+          argument.startsWith(`${record.packageIdentifier}@`),
+      )
+    );
+  }
+  return false;
+}
+
+function sameConfigurationPath(first: string, second: string): boolean {
+  const left = path.resolve(first);
+  const right = path.resolve(second);
+  return process.platform === "win32"
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
+}
+
+function humanInstallationRecord(
+  records: InstallationRecord[],
+  adapter: ClientAdapter,
+  name: string,
+): InstallationRecord | undefined {
+  const matches = records.filter(
+    (item) =>
+      sameConfigurationPath(item.configPath, adapter.configPath()) &&
+      item.configName === name,
+  );
+  return (
+    matches.find((item) => item.client === adapter.id) ??
+    (adapter.id === "copilot-vscode" || adapter.id === "copilot-cli"
+      ? matches.find(
+          (item) =>
+            item.client === "copilot-vscode" || item.client === "copilot-cli",
+        )
+      : undefined)
+  );
+}
+
+async function sharedConfigurationClients(
+  adapter: ClientAdapter,
+  name: string,
+  codexProfile?: string,
+): Promise<ClientAdapter[]> {
+  const selectedPath = await configurationEntryPath(adapter.configPath());
+  if (!selectedPath)
+    throw new Error("The selected configuration directory is missing.");
+  const found: ClientAdapter[] = [];
+  for (const candidate of await getClientAdaptersForContext(codexProfile)) {
+    if (
+      candidate.id === adapter.id ||
+      found.some((item) => item.id === candidate.id)
+    )
+      continue;
+    const candidatePath = await configurationEntryPath(candidate.configPath());
+    if (
+      candidatePath &&
+      sameConfigurationPath(selectedPath, candidatePath) &&
+      name in (await readManagementServers(candidate, true))
+    )
+      found.push(candidate);
+  }
+  return found;
+}
+
+async function configurationEntryPath(
+  configPath: string,
+): Promise<string | undefined> {
+  const resolved = path.resolve(configPath);
+  try {
+    return path.join(
+      await realpath(path.dirname(resolved)),
+      path.basename(resolved),
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
 }
@@ -1274,6 +1674,10 @@ async function managementAdapters(
 }
 
 async function executableExists(command: string): Promise<boolean> {
+  return (await resolveExecutable(command)) !== undefined;
+}
+
+async function resolveExecutable(command: string): Promise<string | undefined> {
   const { access } = await import("node:fs/promises");
   const { delimiter, isAbsolute, join } = await import("node:path");
   const { platform } = await import("node:os");
@@ -1298,12 +1702,12 @@ async function executableExists(command: string): Promise<boolean> {
   for (const candidate of candidates) {
     try {
       await access(candidate);
-      return true;
+      return path.resolve(candidate);
     } catch {
       /* continue PATH search */
     }
   }
-  return false;
+  return undefined;
 }
 
 async function confirm(

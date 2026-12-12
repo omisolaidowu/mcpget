@@ -4,6 +4,7 @@ import {
   realpath,
   readFile,
   readdir,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -946,6 +947,19 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         }),
       ).rejects.toThrow("explicit");
       expect(install).not.toHaveBeenCalled();
+      const directory = managedGitHubInstallPath(plan, root);
+      await mkdir(join(directory, "venv"), { recursive: true });
+      await writeFile(join(directory, "venv", "partial"), "preserve");
+      await expect(
+        installManagedGitHub(plan, 1000, {
+          installRoot: root,
+          runInstaller: install,
+          allowRepositoryBuild: true,
+        }),
+      ).rejects.toThrow(directory);
+      expect(install).not.toHaveBeenCalled();
+      const quarantined = join(root, "quarantined");
+      await rename(directory, quarantined);
       const result = await installManagedGitHub(plan, 1000, {
         installRoot: root,
         runInstaller: install,
@@ -959,6 +973,9 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
       expect(
         gitHubInstallInvocations(result.directory, plan, false)[1]?.args,
       ).toContain(`git+https://github.com/acme/server@${sha}`);
+      expect(await readFile(join(quarantined, "venv", "partial"), "utf8")).toBe(
+        "preserve",
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -1164,6 +1181,68 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
       expect(
         managedGitHubInstallPath({ ...plan, commitSha: "b".repeat(40) }, root),
       ).not.toBe(managedGitHubInstallPath(plan, root));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves an unverified GitHub directory and permits retry after it is moved aside", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mcpget-github-stale-"));
+    try {
+      const installRoot = join(root, "installations");
+      const plan = planGitHubInstallation(inspection("npm")).package!;
+      const directory = managedGitHubInstallPath(plan, installRoot);
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, "unverified"), "keep");
+      const install = vi.fn(async (target: string) => {
+        const packageDir = join(target, "node_modules", "@acme", "server");
+        await mkdir(join(packageDir, "dist"), { recursive: true });
+        await writeFile(
+          join(packageDir, "package.json"),
+          JSON.stringify({
+            name: "@acme/server",
+            version: "1.0.0",
+            bin: { server: "dist/cli.js" },
+          }),
+        );
+        await writeFile(join(packageDir, "dist", "cli.js"), "fixture");
+      });
+
+      await expect(
+        installManagedGitHub(plan, 1000, {
+          installRoot,
+          runInstaller: install,
+        }),
+      ).rejects.toThrow(directory);
+      expect(install).not.toHaveBeenCalled();
+      expect(await readFile(join(directory, "unverified"), "utf8")).toBe(
+        "keep",
+      );
+      const metadataPath = join(directory, "mcpget-installation.json");
+      await writeFile(metadataPath, "{ malformed");
+      await expect(
+        installManagedGitHub(plan, 1000, {
+          installRoot,
+          runInstaller: install,
+        }),
+      ).rejects.toThrow("metadata is malformed");
+      expect(await readFile(metadataPath, "utf8")).toBe("{ malformed");
+      expect(install).not.toHaveBeenCalled();
+      await rm(metadataPath);
+      const quarantined = join(root, "quarantined");
+      await rename(directory, quarantined);
+      const result = await installManagedGitHub(plan, 1000, {
+        installRoot,
+        runInstaller: install,
+      });
+      expect(result.directory).toBe(directory);
+      expect(await readManagedPackageMetadata(directory)).toMatchObject({
+        installationType: "github-npm",
+        github: { commitSha: sha },
+      });
+      expect(await readFile(join(quarantined, "unverified"), "utf8")).toBe(
+        "keep",
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }
